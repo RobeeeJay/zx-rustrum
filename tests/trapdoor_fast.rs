@@ -11,6 +11,27 @@ const STAGE1_BIN: &str = "assemblies/trap-door/Trap Door.bin";
 const STAGE1_MAP: &str = "assemblies/trap-door/out/Trap Door.map";
 const AY_FREE_BIN: &str = "assemblies/trap-door/Trap Door AY free.bin";
 const AY_FREE_MAP: &str = "assemblies/trap-door/out/Trap Door AY free.map";
+const FAST_BIN: &str = "assemblies/trap-door/Trap Door AY fast.bin";
+const FAST_MAP: &str = "assemblies/trap-door/out/Trap Door AY fast.map";
+/// Stage 4's steps alone, for measuring each.
+const FAST_STEPS: [(&str, &str); 4] = [
+    (
+        "assemblies/trap-door/out/fast1.bin",
+        "assemblies/trap-door/out/fast1.map",
+    ),
+    (
+        "assemblies/trap-door/out/fast2.bin",
+        "assemblies/trap-door/out/fast2.map",
+    ),
+    (
+        "assemblies/trap-door/out/fast3.bin",
+        "assemblies/trap-door/out/fast3.map",
+    ),
+    (
+        "assemblies/trap-door/out/fast4.bin",
+        "assemblies/trap-door/out/fast4.map",
+    ),
+];
 /// States from the recording, the original in play.
 const STATES: [&str; 3] = [
     "assemblies/trap-door/states/f40000.sna",
@@ -19,6 +40,8 @@ const STATES: [&str; 3] = [
 ];
 /// The controls the pass reads, which the harness writes after read_controls.
 const CONTROLS: u16 = 0xF5F8;
+/// Which of the two buffers is being drawn into.
+const DRAW_BUFFER: u16 = 0x72F5;
 /// The game's stack, set by the loader; the buffers start above it.
 const STACK_TOP: u16 = 0x6397;
 
@@ -140,6 +163,20 @@ fn carried(original: &Spectrum, stage1: &Build, build: &Build) -> Spectrum {
             };
         spec.bus.poke(a, value);
     }
+    // Stage 4 keeps a row table for the buffer being drawn, chosen when the
+    // buffers swap; a game carried in part way has not swapped yet.
+    if let Some(&row_table) = build.labels.get("row_table") {
+        let draw = u16::from_le_bytes([
+            spec.bus.peek_raw(DRAW_BUFFER),
+            spec.bus.peek_raw(DRAW_BUFFER + 1),
+        ]);
+        let table = if draw >= 0x6B00 {
+            "buffer_rows_2"
+        } else {
+            "buffer_rows_1"
+        };
+        spec.bus.poke(row_table + 1, build.at(table) as u8);
+    }
     spec.cpu = original.cpu.clone();
     if build.has_ay() {
         spec.cpu.i = (build.at("ay_vectors") >> 8) as u8;
@@ -175,9 +212,15 @@ fn controls(n: usize) -> Vec<u8> {
 /// their bytes would not line up.
 fn compared(a: &Build, b: &Build) -> Vec<u16> {
     let sound = a.sound().min(b.sound());
+    // Operands the builds' own code rewrites, which may match by chance.
+    let rewritten: Vec<u16> = [a, b]
+        .iter()
+        .filter_map(|x| x.labels.get("row_table").map(|r| r + 1))
+        .collect();
     (0x4000u16..0x5B00)
         .chain(STACK_TOP..sound)
         .filter(|&x| x < 0x72A0 || a.byte(x) == b.byte(x))
+        .filter(|x| !rewritten.contains(x))
         .collect()
 }
 
@@ -618,6 +661,44 @@ fn the_menu_tune_is_the_beeper_builds_note_for_note() {
     }
 }
 
+// Stage 4 made the drawing cheaper, and must draw the same: each step alone,
+// and all of them, play the same game as stage 1 pass for pass from every
+// state, screen included.
+#[test]
+fn the_fast_builds_play_the_same_game_pass_for_pass() {
+    let mut builds = vec![(FAST_BIN, FAST_MAP)];
+    builds.extend(FAST_STEPS);
+    if !have(&[STAGE1_BIN, STAGE1_MAP, "roms/48.rom", "roms/128.rom"])
+        || !STATES.iter().all(|s| have(&[s]))
+        || !builds.iter().all(|(b, m)| have(&[b, m]))
+    {
+        return;
+    }
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    for (bin, map) in builds {
+        let fast = Build::load(bin, map);
+        let addresses = compared(&stage1, &fast);
+        for state in STATES {
+            let original = original_at_pass(state, &stage1);
+            let (want, _) = play(
+                carried(&original, &stage1, &stage1),
+                &stage1,
+                &addresses,
+                PASSES,
+            );
+            let (got, _) = play(
+                carried(&original, &stage1, &fast),
+                &fast,
+                &addresses,
+                PASSES,
+            );
+            if let Some(d) = first_difference(&want, &got, &addresses) {
+                panic!("{bin} from {state}: {d}");
+            }
+        }
+    }
+}
+
 // The interrupt's handler runs on the game's stack, which grows down from
 // $6397 towards the AY's driver below it. The memory between is filled with a
 // marker, the game played for 300 passes from each state, and the deepest the
@@ -680,4 +761,126 @@ fn the_ay_builds_stack_stays_clear_of_its_driver() {
         "the stack came within {} bytes of the driver",
         deepest - end
     );
+}
+
+/// Labels by address, for charging time to the routine it was spent in.
+fn routine_names(build: &Build) -> Vec<(u16, String)> {
+    let mut v: Vec<(u16, String)> = build
+        .labels
+        .iter()
+        .filter(|(n, a)| **a >= 0x4000 && !n.starts_with("pic_") && !n.starts_with("s_"))
+        .map(|(n, a)| (*a, n.clone()))
+        .collect();
+    v.sort();
+    v
+}
+
+// Where a build's time goes, standing still for 100 passes from each state:
+// every instruction's T-states charged to the label it ran under. Written to
+// assemblies/trap-door/out/profile.txt, busiest first. Run by hand before
+// choosing what stage 4 makes cheaper.
+#[test]
+#[ignore]
+fn profile_the_ay_build() {
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let free = Build::load(
+        &std::env::var("PROFILE_BIN").unwrap_or(AY_FREE_BIN.into()),
+        &std::env::var("PROFILE_MAP").unwrap_or(AY_FREE_MAP.into()),
+    );
+    let names = routine_names(&free);
+    let keys: Vec<u16> = names.iter().map(|(a, _)| *a).collect();
+    let mut charge: std::collections::HashMap<String, u64> = Default::default();
+    let mut total = 0u64;
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        let mut spec = carried(&original, &stage1, &free);
+        let main_pass = free.at("main_pass");
+        let mut passes = 0;
+        while passes < 100 {
+            if spec.cpu.pc == main_pass + 3 {
+                spec.bus.poke(CONTROLS, 0);
+            }
+            let pc = spec.cpu.pc;
+            let t = spec.bus.total_t();
+            spec.step_instruction();
+            let dt = spec.bus.total_t() - t;
+            let name = if pc < 0x4000 {
+                "ROM".to_string()
+            } else {
+                match keys.partition_point(|&a| a <= pc) {
+                    0 => "?".to_string(),
+                    i => names[i - 1].1.clone(),
+                }
+            };
+            *charge.entry(name).or_default() += dt;
+            total += dt;
+            if arrived(&spec, pc, main_pass) {
+                passes += 1;
+            }
+        }
+    }
+    let mut rows: Vec<_> = charge.into_iter().collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+    let text: String = rows
+        .iter()
+        .take(60)
+        .map(|(n, t)| format!("{:5.1}% {t:>11} {n}\n", *t as f64 * 100.0 / total as f64))
+        .collect();
+    std::fs::write("assemblies/trap-door/out/profile.txt", &text).unwrap();
+    eprint!("{text}");
+}
+
+/// Passes a build makes in 1,000 frames from `original`'s state, standing
+/// still: the skill's measure of speed, the same from build to build.
+fn passes_in_1000_frames(original: &Spectrum, stage1: &Build, build: &Build) -> usize {
+    let mut spec = carried(original, stage1, build);
+    let main_pass = build.at("main_pass");
+    let end = spec.bus.total_t() + 1000 * u64::from(spec.bus.model.frame_t());
+    let mut passes = 0;
+    while spec.bus.total_t() < end {
+        if spec.cpu.pc == main_pass + 3 {
+            spec.bus.poke(CONTROLS, 0);
+        }
+        let before = spec.cpu.pc;
+        spec.step_instruction();
+        if arrived(&spec, before, main_pass) {
+            passes += 1;
+        }
+    }
+    passes
+}
+
+// The speed of each build, standing still from each state, written to
+// assemblies/trap-door/out/speed.txt. A measurement, run by hand.
+#[test]
+#[ignore]
+fn how_fast_each_build_is() {
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let builds = [
+        ("stage 1 (48K)", STAGE1_BIN, STAGE1_MAP),
+        ("AY free", AY_FREE_BIN, AY_FREE_MAP),
+        ("fast step 1, clearing", FAST_STEPS[0].0, FAST_STEPS[0].1),
+        ("fast step 2, the list", FAST_STEPS[1].0, FAST_STEPS[1].1),
+        ("fast step 3, the rows", FAST_STEPS[2].0, FAST_STEPS[2].1),
+        (
+            "fast step 4, the comparison",
+            FAST_STEPS[3].0,
+            FAST_STEPS[3].1,
+        ),
+        ("AY fast", FAST_BIN, FAST_MAP),
+    ];
+    let mut text = String::new();
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        for (name, bin, map) in builds {
+            if std::fs::metadata(bin).is_err() {
+                continue;
+            }
+            let build = Build::load(bin, map);
+            let n = passes_in_1000_frames(&original, &stage1, &build);
+            text += &format!("{state}: {name}: {n} passes in 1,000 frames\n");
+        }
+    }
+    std::fs::write("assemblies/trap-door/out/speed.txt", &text).unwrap();
+    eprint!("{text}");
 }
