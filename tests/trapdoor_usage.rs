@@ -1,0 +1,181 @@
+//! What of Trap Door's memory its own recording uses: the measurements the
+//! rebuild-for-128k skill takes before anything is moved. The original plays
+//! its recording, 189,333 frames of all five tasks. It takes a minute, so it
+//! is run by hand:
+//!
+//! ```text
+//! cargo test --release --test trapdoor_usage -- --ignored --nocapture
+//! ```
+
+use zx_rustrum::machine::{Model, Playback, Spectrum, Stop};
+use zx_rustrum::tracker::Tracker;
+
+const RECORDING: &str = "recordings/trapdoor.rzx";
+const OUT: &str = "assemblies/trap-door/out";
+
+fn inputs_present() -> bool {
+    std::fs::metadata(RECORDING).is_ok() && std::fs::metadata("roms/48.rom").is_ok()
+}
+
+/// Plays the recording from `start` (a snapshot of a build standing where the
+/// recording starts, or the recording's own) with a fresh tracker, frame by
+/// frame, until it ends or comes adrift, calling `each` after every frame.
+fn replay_from(
+    start: Option<(&str, &str)>,
+    each: &mut dyn FnMut(&Spectrum, usize),
+) -> (Spectrum, usize) {
+    let recording = zx_rustrum::rzx::parse(&std::fs::read(RECORDING).unwrap()).unwrap();
+    let snap = recording.snapshot.clone().unwrap();
+    let mut spec = Spectrum::with_model(Model::Spectrum48);
+    spec.load_rom(&std::fs::read("roms/48.rom").unwrap());
+    match start {
+        Some((path, kind)) => {
+            zx_rustrum::snapshot::load_bytes(&mut spec, kind, &std::fs::read(path).unwrap())
+                .unwrap();
+        }
+        None => {
+            zx_rustrum::snapshot::load_bytes(&mut spec, &snap.extension, &snap.data).unwrap();
+        }
+    }
+    spec.bus.playback = Some(Playback::default());
+    spec.bus.tracker = Tracker::new();
+    let mut carry = 0;
+    for frame in 0..recording.len() {
+        if let Some(snapshot) = recording.snapshot_before(frame) {
+            zx_rustrum::rzx::carry_on_from(&mut spec, snapshot).unwrap();
+        }
+        let f = &recording.frames[frame];
+        let (asked, left) = zx_rustrum::rzx::owed(f.fetches.max(1) as u32, carry);
+        if let Some(playback) = &mut spec.bus.playback {
+            playback.start_frame(f.inputs.clone());
+        }
+        let (stop, done) = spec.run_fetches(asked);
+        assert!(
+            matches!(stop, Stop::Budget),
+            "frame {frame}: stopped by {stop:?}"
+        );
+        carry = left + done.saturating_sub(asked);
+        spec.bus.end_frame_here();
+        spec.bus.raise_interrupt();
+        let playback = spec.bus.playback.as_ref().unwrap();
+        if playback.short > 0 || playback.unread > 0 {
+            return (spec, frame);
+        }
+        each(&spec, frame);
+    }
+    let frames = recording.len();
+    (spec, frames)
+}
+
+// The AY's driver and its pitch table need memory the game never uses. Two
+// lists, longest first, in OUT/unused.txt: memory never read, written or run
+// in the whole recording and zero at its first frame (the driver can simply
+// be loaded there), and the same whatever it held at the first frame (the
+// game's loader may have left something there that nothing then reads).
+#[test]
+#[ignore]
+fn where_nothing_is_used() {
+    if !inputs_present() {
+        eprintln!("no recording or ROM; skipping");
+        return;
+    }
+    let recording = zx_rustrum::rzx::parse(&std::fs::read(RECORDING).unwrap()).unwrap();
+    let snap = recording.snapshot.clone().unwrap();
+    let mut first = Spectrum::with_model(Model::Spectrum48);
+    zx_rustrum::snapshot::load_bytes(&mut first, &snap.extension, &snap.data).unwrap();
+    let (spec, frames) = replay_from(None, &mut |_, _| {});
+    assert_eq!(
+        frames,
+        recording.len(),
+        "the recording came adrift at {frames}"
+    );
+    let t = &spec.bus.tracker;
+    let untouched = |a: u16| {
+        let i = spec.bus.phys_index(a);
+        t.read_count[i] == 0 && t.write_count[i] == 0 && !t.executed[i]
+    };
+    let runs_of = |keep: &dyn Fn(u16) -> bool| {
+        let mut runs: Vec<(u16, u16)> = Vec::new();
+        for a in 0x5B00u16..=0xFFFF {
+            if keep(a) {
+                match runs.last_mut() {
+                    Some(r) if r.1 == a - 1 => r.1 = a,
+                    _ => runs.push((a, a)),
+                }
+            }
+        }
+        runs.sort_by_key(|r| std::cmp::Reverse(r.1 - r.0));
+        runs
+    };
+    let zero = runs_of(&|a| untouched(a) && first.bus.peek_raw(a) == 0);
+    let any = runs_of(&untouched);
+    let total = |runs: &[(u16, u16)]| runs.iter().map(|r| (r.1 - r.0) as usize + 1).sum::<usize>();
+    let list = |runs: &[(u16, u16)]| -> String {
+        runs.iter()
+            .take(20)
+            .map(|(a, b)| format!("${a:04X}-${b:04X} {}\n", b - a + 1))
+            .collect()
+    };
+    let text = format!(
+        "Zero at the first frame and never used: {} bytes\n{}\nNever used, whatever it held: {} bytes\n{}",
+        total(&zero),
+        list(&zero),
+        total(&any),
+        list(&any)
+    );
+    std::fs::create_dir_all(OUT).unwrap();
+    std::fs::write(format!("{OUT}/unused.txt"), &text).unwrap();
+    eprint!("{text}");
+    // A measurement, so it fails only if nothing was counted: the picture
+    // interpreter runs every pass.
+    assert!(
+        t.executed[spec.bus.phys_index(0xE73B)],
+        "picture_program never ran: execution was not tracked"
+    );
+}
+
+/// The screen, pixels and attributes, as the program left them.
+fn screen(spec: &Spectrum) -> Vec<u8> {
+    (0x4000..0x5B00u16).map(|a| spec.bus.peek_raw(a)).collect()
+}
+
+const MOVED: &str = "assemblies/trap-door/out/moved.z80";
+
+// Stage 1 makes the export movable: every address from $72A0 up a label, and
+// every address held in data a word of one. The only proof is moving it. The
+// variant has everything from next_game to the sound code 16 bytes on (not
+// 256, so a table found by its page would show too) and must play the whole
+// recording with the original's screen every 2,000 frames, never coming
+// adrift. Trap Door's random numbers come from a seed and nothing else, and
+// nothing reads the code as data, so unlike Knight Lore's it has no reason
+// to part from the recording at all.
+#[test]
+#[ignore]
+fn the_code_moved_on_plays_the_recording_as_the_original_does() {
+    if !inputs_present() || std::fs::metadata(MOVED).is_err() {
+        eprintln!("no recording, moved build or ROM; skipping");
+        return;
+    }
+    let watch = |start: Option<(&str, &str)>| {
+        let mut screens = Vec::new();
+        let (_, frames) = replay_from(start, &mut |s, f| {
+            if f % 2000 == 0 {
+                screens.push(screen(s));
+            }
+        });
+        (screens, frames)
+    };
+    let (original, frames) = watch(None);
+    let (moved, moved_frames) = watch(Some((MOVED, "z80")));
+    assert_eq!(
+        moved_frames, frames,
+        "the moved build came adrift at frame {moved_frames} of {frames}"
+    );
+    if let Some(i) = original.iter().zip(&moved).position(|(a, b)| a != b) {
+        panic!("the screens part at frame {}", i * 2000);
+    }
+    eprintln!(
+        "{} screens the same, all {frames} frames played",
+        moved.len()
+    );
+}
