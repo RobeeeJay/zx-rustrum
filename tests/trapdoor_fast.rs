@@ -1021,3 +1021,42 @@ fn the_paced_build_holds_seven_frames_a_pass() {
         );
     }
 }
+
+// Where the stage 4 build loses time to contention, by page of 256 bytes:
+// what stage 6 has to decide what to move from. A measurement, run by hand.
+#[test]
+#[ignore]
+fn where_the_contention_is() {
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let fast = Build::load(FAST_BIN, FAST_MAP);
+    let (mut total, mut stalls) = (0u64, [0u64; 256]);
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        let mut spec = carried(&original, &stage1, &fast);
+        spec.bus.stalls = Some(Box::new([0; 256]));
+        let t0 = spec.bus.total_t();
+        let main_pass = fast.at("main_pass");
+        let mut passes = 0;
+        while passes < 100 {
+            if spec.cpu.pc == main_pass + 3 {
+                spec.bus.poke(CONTROLS, 0);
+            }
+            let before = spec.cpu.pc;
+            spec.step_instruction();
+            if arrived(&spec, before, main_pass) {
+                passes += 1;
+            }
+        }
+        total += spec.bus.total_t() - t0;
+        for (s, n) in stalls.iter_mut().zip(spec.bus.stalls.as_ref().unwrap().iter()) {
+            *s += n;
+        }
+    }
+    let all: u64 = stalls.iter().sum();
+    eprintln!("contention: {all} of {total} T-states, {:.1}%", all as f64 * 100.0 / total as f64);
+    let mut pages: Vec<(usize, u64)> = stalls.iter().copied().enumerate().filter(|(_, n)| *n > 0).collect();
+    pages.sort_by_key(|p| std::cmp::Reverse(p.1));
+    for (page, n) in pages.iter().take(24) {
+        eprintln!("  ${page:02X}00: {:.1}%", *n as f64 * 100.0 / total as f64);
+    }
+}
