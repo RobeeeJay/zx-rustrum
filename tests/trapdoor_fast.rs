@@ -1,0 +1,683 @@
+//! Trap Door rebuilt for the 128K in `assemblies/trap-door/`: each build
+//! against the one before, pass for pass. The rebuilt games are the game's own
+//! code and are not in the repository, so each test skips itself when they are
+//! absent, as the tape tests do.
+
+use zx_rustrum::machine::{Model, Spectrum};
+use zx_rustrum::scope;
+
+/// The stage 1 build: the export made movable, the original's bytes exactly.
+const STAGE1_BIN: &str = "assemblies/trap-door/Trap Door.bin";
+const STAGE1_MAP: &str = "assemblies/trap-door/out/Trap Door.map";
+const AY_FREE_BIN: &str = "assemblies/trap-door/Trap Door AY free.bin";
+const AY_FREE_MAP: &str = "assemblies/trap-door/out/Trap Door AY free.map";
+/// States from the recording, the original in play.
+const STATES: [&str; 3] = [
+    "assemblies/trap-door/states/f40000.sna",
+    "assemblies/trap-door/states/f100000.sna",
+    "assemblies/trap-door/states/f160000.sna",
+];
+/// The controls the pass reads, which the harness writes after read_controls.
+const CONTROLS: u16 = 0xF5F8;
+/// The game's stack, set by the loader; the buffers start above it.
+const STACK_TOP: u16 = 0x6397;
+
+fn have(files: &[&str]) -> bool {
+    let missing: Vec<_> = files
+        .iter()
+        .filter(|f| std::fs::metadata(f).is_err())
+        .collect();
+    if !missing.is_empty() {
+        eprintln!("no {missing:?}; skipping");
+    }
+    missing.is_empty()
+}
+
+fn map(path: &str) -> std::collections::HashMap<String, u16> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (name, addr) = (f.next()?, f.next()?);
+            if f.next().is_some() {
+                return None;
+            }
+            Some((name.to_string(), u16::from_str_radix(&addr[1..], 16).ok()?))
+        })
+        .collect()
+}
+
+/// A build: its binary laid out over 64K from its lowest address, and its map.
+struct Build {
+    image: Vec<u8>,
+    base: u16,
+    labels: std::collections::HashMap<String, u16>,
+}
+
+impl Build {
+    fn load(bin: &str, map_path: &str) -> Build {
+        let labels = map(map_path);
+        let base = if labels.contains_key("driver_start") {
+            labels["driver_start"]
+        } else {
+            0x72A0
+        };
+        Build {
+            image: std::fs::read(bin).unwrap(),
+            base,
+            labels,
+        }
+    }
+    fn at(&self, name: &str) -> u16 {
+        *self
+            .labels
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} is not in the map"))
+    }
+    fn byte(&self, a: u16) -> Option<u8> {
+        let i = usize::from(a.checked_sub(self.base)?);
+        self.image.get(i).copied()
+    }
+    fn has_ay(&self) -> bool {
+        self.labels.contains_key("ay_vectors")
+    }
+    /// The first address of the sound code, which moves when the AY's calls
+    /// go into it; below it the builds keep the same addresses.
+    fn sound(&self) -> u16 {
+        self.at("end_tune")
+    }
+}
+
+/// The original in play, from a recording's state, run on to the top of a pass.
+fn original_at_pass(state: &str, stage1: &Build) -> Spectrum {
+    let mut spec = Spectrum::with_model(Model::Spectrum48);
+    spec.load_rom(&std::fs::read("roms/48.rom").unwrap());
+    zx_rustrum::snapshot::load_bytes(&mut spec, "sna", &std::fs::read(state).unwrap()).unwrap();
+    let main_pass = stage1.at("main_pass");
+    let mut steps = 0;
+    while spec.cpu.pc != main_pass {
+        spec.step_instruction();
+        steps += 1;
+        assert!(steps < 50_000_000, "{state} never reached main_pass");
+    }
+    spec
+}
+
+/// `build` with the game's state from `original` (at the top of a pass)
+/// carried into it. Below the sound code, a byte the build has the same as
+/// stage 1 is the game's, and comes from the state; a byte it has different is
+/// its own code, and comes from it. The sound code and the AY's driver are the
+/// build's own. A build with the AY is a 128K, with its interrupt on.
+fn carried(original: &Spectrum, stage1: &Build, build: &Build) -> Spectrum {
+    let model = if build.has_ay() {
+        Model::Spectrum128
+    } else {
+        Model::Spectrum48
+    };
+    let mut spec = Spectrum::with_model(model);
+    let rom = if build.has_ay() {
+        "roms/128.rom"
+    } else {
+        "roms/48.rom"
+    };
+    spec.load_rom(&std::fs::read(rom).unwrap());
+    if build.has_ay() {
+        // ROM 1, the 48K BASIC the game calls into, paged in and left free.
+        spec.bus.write_paging(0x10);
+    }
+    let sound = build.sound();
+    for a in 0x4000u16..=0xFFFF {
+        let state = original.bus.peek_raw(a);
+        let own = build.byte(a);
+        let value =
+            if a >= sound || (build.has_ay() && a >= build.base && a < build.at("driver_end")) {
+                own.unwrap_or(state)
+            } else if a >= 0x72A0 && own != stage1.byte(a) {
+                own.unwrap()
+            } else {
+                state
+            };
+        spec.bus.poke(a, value);
+    }
+    spec.cpu = original.cpu.clone();
+    if build.has_ay() {
+        spec.cpu.i = (build.at("ay_vectors") >> 8) as u8;
+        spec.cpu.im = 2;
+        spec.cpu.iff1 = true;
+        spec.cpu.iff2 = true;
+    }
+    spec
+}
+
+/// The controls held for each pass: one of six (never the seventh, which
+/// pauses), or none, each held 5 to 34 passes, the same every run.
+fn controls(n: usize) -> Vec<u8> {
+    let mut seed = 12345u32;
+    let mut out = Vec::new();
+    while out.len() < n {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        let pick = (seed >> 16) % 7;
+        let value = if pick == 6 { 0 } else { 1 << pick };
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        let hold = 5 + (seed >> 16) % 30;
+        out.extend(std::iter::repeat_n(value as u8, hold as usize));
+    }
+    out.truncate(n);
+    out
+}
+
+/// What is compared at the top of every pass: the screen, the two buffers
+/// above the stack, and everything from $72A0 to the sound code that the two
+/// builds being compared have the same: the variables, records, scripts,
+/// pictures and code. Below the stack is the AY's driver in one and nothing in
+/// the other. Both builds are read through the same list of addresses, or
+/// their bytes would not line up.
+fn compared(a: &Build, b: &Build) -> Vec<u16> {
+    let sound = a.sound().min(b.sound());
+    (0x4000u16..0x5B00)
+        .chain(STACK_TOP..sound)
+        .filter(|&x| x < 0x72A0 || a.byte(x) == b.byte(x))
+        .collect()
+}
+
+fn comparable(spec: &Spectrum, addresses: &[u16]) -> Vec<u8> {
+    addresses.iter().map(|&a| spec.bus.peek_raw(a)).collect()
+}
+
+/// `passes` passes from where `spec` stands, at the top of one, with the
+/// controls set after read_controls each pass; what each pass left, and the
+/// T-states they took.
+fn play(
+    mut spec: Spectrum,
+    build: &Build,
+    addresses: &[u16],
+    passes: usize,
+) -> (Vec<Vec<u8>>, u64) {
+    let main_pass = build.at("main_pass");
+    let after_controls = main_pass + 3;
+    let held = controls(passes);
+    let mut out = Vec::new();
+    let start = spec.bus.total_t();
+    let mut steps = 0u64;
+    while out.len() < passes {
+        if spec.cpu.pc == after_controls {
+            spec.bus.poke(CONTROLS, held[out.len()]);
+        }
+        let before = spec.cpu.pc;
+        spec.step_instruction();
+        steps += 1;
+        assert!(steps < 4_000_000_000, "the game stopped making passes");
+        if arrived(&spec, before, main_pass) {
+            out.push(comparable(&spec, addresses));
+        }
+    }
+    (out, spec.bus.total_t() - start)
+}
+
+/// Whether the step from `before` arrived at the top of a pass. An interrupt
+/// taken with PC at main_pass returns to it, from the handler's RETI below
+/// $72A0, and is not a new pass: counted, it put every control a pass late.
+fn arrived(spec: &Spectrum, before: u16, main_pass: u16) -> bool {
+    spec.cpu.pc == main_pass && before >= 0x72A0
+}
+
+fn first_difference(a: &[Vec<u8>], b: &[Vec<u8>], addresses: &[u16]) -> Option<String> {
+    a.iter().zip(b).enumerate().find_map(|(pass, (x, y))| {
+        let differ: Vec<u16> = x
+            .iter()
+            .zip(y)
+            .zip(addresses)
+            .filter(|((p, q), _)| p != q)
+            .map(|(_, &at)| at)
+            .collect();
+        let at = *differ.first()?;
+        let i = addresses.iter().position(|&x| x == at).unwrap();
+        let later: Vec<usize> = (pass..a.len().min(b.len()))
+            .filter(|&n| a[n] != b[n])
+            .take(8)
+            .collect();
+        Some(format!(
+            "pass {pass}: ${at:04X} is ${:02X} and ${:02X}, {} bytes differ, from ${:04X} to \
+             ${:04X}; passes that differ: {later:?}",
+            x[i],
+            y[i],
+            differ.len(),
+            differ[0],
+            differ[differ.len() - 1]
+        ))
+    })
+}
+
+const PASSES: usize = 300;
+
+// Everything after this compares one build with another, so the harness has
+// to be shown to work first: the original carried into itself plays the same
+// game twice, and the controls reach it, so a different set of them plays a
+// different game.
+#[test]
+fn the_harness_plays_the_same_game_twice_and_the_controls_reach_it() {
+    if !have(&[STATES[0], STAGE1_BIN, STAGE1_MAP, "roms/48.rom"]) {
+        return;
+    }
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let original = original_at_pass(STATES[0], &stage1);
+    let addresses = compared(&stage1, &stage1);
+    let (a, _) = play(
+        carried(&original, &stage1, &stage1),
+        &stage1,
+        &addresses,
+        PASSES,
+    );
+    let (b, _) = play(
+        carried(&original, &stage1, &stage1),
+        &stage1,
+        &addresses,
+        PASSES,
+    );
+    assert_eq!(
+        first_difference(&a, &b, &addresses),
+        None,
+        "the same build twice"
+    );
+    // No controls at all: Berk stands still, and the game goes another way.
+    let mut still = carried(&original, &stage1, &stage1);
+    let main_pass = stage1.at("main_pass");
+    let mut seen = Vec::new();
+    while seen.len() < PASSES {
+        if still.cpu.pc == main_pass + 3 {
+            still.bus.poke(CONTROLS, 0);
+        }
+        let before = still.cpu.pc;
+        still.step_instruction();
+        if arrived(&still, before, main_pass) {
+            seen.push(comparable(&still, &addresses));
+        }
+    }
+    assert!(
+        first_difference(&a, &seen, &addresses).is_some(),
+        "the controls never changed anything"
+    );
+}
+
+// Stage 3 moved the sound to the AY and the effects to its interrupt, and
+// nothing else: the game must be the same, pass for pass, with the same
+// controls, from three places in the recording. The beeper build stopped while
+// each effect played and this one doesn't, so they take different time to the
+// same passes.
+#[test]
+fn the_ay_build_plays_the_same_game_pass_for_pass() {
+    if !have(&[
+        STAGE1_BIN,
+        STAGE1_MAP,
+        AY_FREE_BIN,
+        AY_FREE_MAP,
+        "roms/48.rom",
+        "roms/128.rom",
+    ]) || !STATES.iter().all(|s| have(&[s]))
+    {
+        return;
+    }
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let free = Build::load(AY_FREE_BIN, AY_FREE_MAP);
+    let addresses = compared(&stage1, &free);
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        let (want, beeper_t) = play(
+            carried(&original, &stage1, &stage1),
+            &stage1,
+            &addresses,
+            PASSES,
+        );
+        let (got, ay_t) = play(
+            carried(&original, &stage1, &free),
+            &free,
+            &addresses,
+            PASSES,
+        );
+        if let Some(d) = first_difference(&want, &got, &addresses) {
+            panic!("{state}: {d}");
+        }
+        eprintln!(
+            "{state}: {PASSES} passes the same; the beeper build took {:.1} frames a pass, the \
+             AY build {:.1}",
+            beeper_t as f64 / 69_888.0 / PASSES as f64,
+            ay_t as f64 / 70_908.0 / PASSES as f64
+        );
+    }
+}
+
+const RATE: f64 = 48_000.0;
+/// The effect asked for, which play_effect plays and clears.
+const EFFECT: u16 = 0x7309;
+/// Two bytes nothing uses, below the stack and above the AY's driver, where a
+/// machine is parked in JR $ once the call under test returns.
+const PARK: u16 = 0x6300;
+
+/// Calls `at` and runs until it returns.
+fn call(spec: &mut Spectrum, at: u16) {
+    let back = spec.cpu.pc;
+    let sp = spec.cpu.sp;
+    spec.cpu.sp = sp.wrapping_sub(2);
+    spec.bus.poke(spec.cpu.sp, back as u8);
+    spec.bus
+        .poke(spec.cpu.sp.wrapping_add(1), (back >> 8) as u8);
+    spec.cpu.pc = at;
+    let mut steps = 0u64;
+    while !(spec.cpu.pc == back && spec.cpu.sp == sp) {
+        spec.step_instruction();
+        steps += 1;
+        assert!(steps < 500_000_000, "${at:04X} never returned");
+    }
+}
+
+fn frames(spec: &mut Spectrum, n: usize) {
+    let t = spec.bus.model.frame_t();
+    for _ in 0..n {
+        spec.run(t);
+    }
+}
+
+/// The loudest pitch in each 20ms, or 0 where it is quiet.
+fn pitches(samples: &[f32]) -> Vec<f64> {
+    let hop = (RATE / 50.0) as usize;
+    samples
+        .windows(2048)
+        .step_by(hop)
+        .map(|w| {
+            let rms = (w.iter().map(|s| s * s).sum::<f32>() / w.len() as f32).sqrt();
+            if rms < 0.01 {
+                0.0
+            } else {
+                // Below 150Hz is the effect's on and off, not a note: the
+                // beeper's and the AY's outputs are one-sided.
+                let mut db = scope::spectrum(w);
+                let floor = (150.0 / RATE * w.len() as f64) as usize;
+                for d in db.iter_mut().take(floor) {
+                    *d = f32::MIN;
+                }
+                scope::loudest(&db, RATE).map_or(0.0, |(hz, _)| hz)
+            }
+        })
+        .collect()
+}
+
+/// Effect `n` in `build`, from `original` at the top of a pass, until it has
+/// played and a second more: the sound as pitches every 20ms.
+fn effect_sound(original: &Spectrum, stage1: &Build, build: &Build, n: u8) -> Vec<f64> {
+    let mut spec = carried(original, stage1, build);
+    spec.bus.audio.volume = 1.0;
+    spec.bus.audio.tap = Some(Vec::new());
+    spec.bus.poke(PARK, 0x18);
+    spec.bus.poke(PARK + 1, 0xFE);
+    spec.cpu.pc = PARK;
+    spec.bus.poke(EFFECT, n);
+    call(&mut spec, build.at("play_effect"));
+    // The beeper build returns when the effect is over; the AY build at
+    // once, and its interrupt plays the effect until it clears fx_active.
+    if build.has_ay() {
+        let active = build.at("fx_active");
+        let mut n = 0;
+        while spec.bus.peek_raw(active) != 0 {
+            frames(&mut spec, 1);
+            n += 1;
+            assert!(n < 1000, "effect {n} never ended");
+        }
+    }
+    frames(&mut spec, 10);
+    let mut p = pitches(spec.bus.audio.tap.as_ref().unwrap());
+    // What is left once the sound stops, and what the DC blocker does as it
+    // settles, which reads as about 152Hz, is not the effect.
+    while p.last().is_some_and(|hz| *hz < 160.0) {
+        p.pop();
+    }
+    while p.first() == Some(&0.0) {
+        p.remove(0);
+    }
+    p
+}
+
+// The effects are played by the interrupt now, from the beeper build's own
+// table: each step's pulse lengths turned into the T-states the step took,
+// and at each interrupt the AY given a tone of the period of the step
+// sounding half a frame on. One tone a frame can follow a sweep that takes
+// several frames, and can't follow one that comes round within a frame, so
+// the rule is in three parts:
+// - every effect lasts as long, to within two 20ms steps;
+// - every one that is a tone, not noise, and lasts three steps or more, has
+//   its middle pitch (the median of its steps) within 12% of the beeper's;
+// - the three that sweep slowly, 8, 11 and 15, agree step for step, within
+//   12%, in at least 85% of their steps.
+// The effects whose high pulse takes its length from bytes of the ROM are
+// noise, and only their length is compared. None of this has been listened to.
+#[test]
+fn every_effect_sounds_as_the_beeper_builds_did() {
+    if !have(&[
+        STATES[0],
+        STAGE1_BIN,
+        STAGE1_MAP,
+        AY_FREE_BIN,
+        AY_FREE_MAP,
+        "roms/48.rom",
+        "roms/128.rom",
+    ]) {
+        return;
+    }
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let free = Build::load(AY_FREE_BIN, AY_FREE_MAP);
+    let original = original_at_pass(STATES[0], &stage1);
+    let effects = stage1.at("effects");
+    let mut report = Vec::new();
+    for n in 1..=20u8 {
+        let noise = original.bus.peek_raw(effects + 8 * u16::from(n - 1) + 6) < 0x80;
+        let want = effect_sound(&original, &stage1, &stage1, n);
+        let got = effect_sound(&original, &stage1, &free, n);
+        let close = want
+            .iter()
+            .zip(&got)
+            .filter(|(w, g)| **w > 0.0 && **g > 0.0)
+            .map(|(w, g)| (g / w - 1.0).abs() < 0.12)
+            .collect::<Vec<_>>();
+        let agree = close.iter().filter(|c| **c).count();
+        let median = |v: &[f64]| {
+            let mut v: Vec<f64> = v.iter().copied().filter(|hz| *hz > 0.0).collect();
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        let (mw, mg) = (median(&want), median(&got));
+        report.push(format!(
+            "effect {n}{}: {} and {} steps, middle pitch {mw:.0}Hz and {mg:.0}Hz, step for step \
+             {agree} of {}",
+            if noise { " (noise)" } else { "" },
+            want.len(),
+            got.len(),
+            close.len()
+        ));
+        assert!(
+            want.len().abs_diff(got.len()) <= 2,
+            "effect {n} lasts {} 20ms steps on the beeper and {} on the AY\nbeeper {want:.0?}\nAY {got:.0?}",
+            want.len(),
+            got.len()
+        );
+        if !noise && want.len() >= 3 {
+            assert!(
+                (mg / mw - 1.0).abs() < 0.12,
+                "effect {n}: the middle pitch is {mw:.0}Hz on the beeper and {mg:.0}Hz on the AY\n\
+                 beeper {want:.0?}\nAY {got:.0?}"
+            );
+        }
+        if [8, 11, 15].contains(&n) {
+            assert!(
+                agree * 100 >= close.len() * 85,
+                "effect {n}: step for step the pitch agrees in only {agree} of {}\nbeeper \
+                 {want:.0?}\nAY {got:.0?}",
+                close.len()
+            );
+        }
+    }
+    eprintln!("{}", report.join("\n"));
+}
+
+const STAGE1_START: &str = "assemblies/trap-door/out/Trap Door start.z80";
+const AY_FREE_START: &str = "assemblies/trap-door/Trap Door AY free.szx";
+
+/// A build standing where the recording starts, at the menu in its tune,
+/// with what it plays tapped.
+fn at_the_menu(snap: &str) -> Spectrum {
+    let (model, rom) = if snap.ends_with(".szx") {
+        (Model::Spectrum128, "roms/128.rom")
+    } else {
+        (Model::Spectrum48, "roms/48.rom")
+    };
+    let mut spec = Spectrum::with_model(model);
+    spec.load_rom(&std::fs::read(rom).unwrap());
+    let data = std::fs::read(snap).unwrap();
+    if model == Model::Spectrum128 {
+        zx_rustrum::szx::load(&mut spec, &data).unwrap();
+    } else {
+        zx_rustrum::snapshot::load_z80(&mut spec, &data).unwrap();
+    }
+    spec.bus.audio.volume = 1.0;
+    spec.bus.audio.tap = Some(Vec::new());
+    spec
+}
+
+/// The lowest peak between 60Hz and 8kHz within 12dB of the loudest there:
+/// the tune's lower voice. Above 8kHz is a voice counting 1, the tune's
+/// silence, which the beeper plays at 18kHz and the AY not at all.
+fn lowest_strong(db: &[f32]) -> f64 {
+    let bin = RATE / (db.len() * 2) as f64;
+    let (lo, hi) = ((60.0 / bin) as usize, (8000.0 / bin) as usize);
+    let top = db[lo..hi].iter().fold(f32::MIN, |m, d| m.max(*d));
+    (lo + 1..hi - 1)
+        .find(|&k| db[k] > top - 12.0 && db[k] >= db[k - 1] && db[k] >= db[k + 1])
+        .map_or(0.0, |k| k as f64 * bin)
+}
+
+/// The tune as runs of one loudest pitch (within 6%) and how many 20ms each
+/// held, quiet and 20ms between notes left out.
+fn notes(samples: &[f32]) -> Vec<(f64, usize)> {
+    let hop = (RATE / 50.0) as usize;
+    let mut out: Vec<(f64, usize)> = Vec::new();
+    for w in samples.windows(4096).step_by(hop) {
+        let rms = (w.iter().map(|s| s * s).sum::<f32>() / 4096.0).sqrt();
+        let hz = if rms < 0.01 {
+            0.0
+        } else {
+            lowest_strong(&scope::spectrum(w))
+        };
+        match out.last_mut() {
+            Some((last, n)) if *last > 0.0 && (hz / *last - 1.0).abs() < 0.06 => *n += 1,
+            _ => out.push((hz, 1)),
+        }
+    }
+    out.retain(|(hz, n)| *hz > 0.0 && *n > 2);
+    out
+}
+
+// The tune keeps the beeper build's loops, with the speaker's OUTs made OUT
+// ($FF), and sets the AY as each note begins: a voice counting n is a square
+// wave of period 192n T-states in the beeper build, a tone period of 6n on
+// the AY. It has to be the beeper's tune, note for note: the lower voice
+// followed, two notes of one pitch counted as one run since the beeper's join
+// up and the AY's are struck apart, pitch held to 7% (the analysis's bins are
+// 12Hz apart at 2,048 samples, which is 6% at the lowest notes), length to 3
+// of 20ms or 15%, whichever is more (the 128K's clock is 1.3% faster). The
+// drums are the AY's noise where the beeper toggled the speaker by bits of
+// the ROM, a different sound, which reads as short runs at other pitches in
+// among the 70Hz of a drum passage: runs shorter than six 20ms are left out of
+// both before they are compared. The drums have not been listened to.
+#[test]
+fn the_menu_tune_is_the_beeper_builds_note_for_note() {
+    if !have(&[STAGE1_START, AY_FREE_START, "roms/48.rom", "roms/128.rom"]) {
+        return;
+    }
+    let tune = |snap: &str| {
+        let mut spec = at_the_menu(snap);
+        frames(&mut spec, 700);
+        let mut runs: Vec<(f64, usize)> = Vec::new();
+        for (hz, n) in notes(spec.bus.audio.tap.as_ref().unwrap())
+            .into_iter()
+            .filter(|(_, n)| *n >= 6)
+        {
+            match runs.last_mut() {
+                Some((last, m)) if (hz / *last - 1.0).abs() < 0.07 => *m += n,
+                _ => runs.push((hz, n)),
+            }
+        }
+        runs
+    };
+    let (beeper, ay) = (tune(STAGE1_START), tune(AY_FREE_START));
+    assert!(beeper.len() >= 40, "the beeper build's tune: {beeper:.0?}");
+    for (i, ((want, wn), (got, gn))) in beeper.iter().zip(&ay).take(40).enumerate() {
+        assert!(
+            (got / want - 1.0).abs() < 0.07 && wn.abs_diff(*gn) <= 3.max(wn * 15 / 100),
+            "run {i}: the beeper build plays {want:.0}Hz for {wn}, the AY build {got:.0}Hz for \
+             {gn}\nbeeper {beeper:.0?}\nAY {ay:.0?}"
+        );
+    }
+}
+
+// The interrupt's handler runs on the game's stack, which grows down from
+// $6397 towards the AY's driver below it. The memory between is filled with a
+// marker, the game played for 300 passes from each state, and the deepest the
+// stack reached measured: it must stay clear of the driver. Interrupts must be
+// on at the top of every pass (the beeper build turned them off in its tune
+// and its drum roll), and the handler must have run.
+#[test]
+fn the_ay_builds_stack_stays_clear_of_its_driver() {
+    if !have(&[
+        STAGE1_BIN,
+        STAGE1_MAP,
+        AY_FREE_BIN,
+        AY_FREE_MAP,
+        "roms/48.rom",
+        "roms/128.rom",
+    ]) || !STATES.iter().all(|s| have(&[s]))
+    {
+        return;
+    }
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let free = Build::load(AY_FREE_BIN, AY_FREE_MAP);
+    let (end, handler) = (free.at("driver_end"), free.at("ay_interrupt"));
+    let main_pass = free.at("main_pass");
+    let mut deepest = STACK_TOP;
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        let mut spec = carried(&original, &stage1, &free);
+        for a in end..spec.cpu.sp {
+            spec.bus.poke(a, 0xA5);
+        }
+        let held = controls(PASSES);
+        let (mut passes, mut taken) = (0, 0usize);
+        while passes < PASSES {
+            if spec.cpu.pc == main_pass + 3 {
+                spec.bus.poke(CONTROLS, held[passes]);
+            }
+            let before = spec.cpu.pc;
+            spec.step_instruction();
+            taken += usize::from(spec.cpu.pc == handler);
+            if arrived(&spec, before, main_pass) {
+                assert!(spec.cpu.iff1, "{state}: interrupts off at pass {passes}");
+                passes += 1;
+            }
+        }
+        let low = (end..STACK_TOP)
+            .find(|&a| spec.bus.peek_raw(a) != 0xA5)
+            .unwrap();
+        deepest = deepest.min(low);
+        assert!(
+            taken > PASSES,
+            "{state}: the handler ran {taken} times in {PASSES} passes"
+        );
+    }
+    eprintln!(
+        "the stack reached ${deepest:04X}; the driver ends at ${end:04X}, {} bytes below",
+        deepest - end
+    );
+    assert!(
+        deepest - end >= 64,
+        "the stack came within {} bytes of the driver",
+        deepest - end
+    );
+}
