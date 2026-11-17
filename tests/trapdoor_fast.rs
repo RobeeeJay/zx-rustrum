@@ -1048,13 +1048,24 @@ fn where_the_contention_is() {
             }
         }
         total += spec.bus.total_t() - t0;
-        for (s, n) in stalls.iter_mut().zip(spec.bus.stalls.as_ref().unwrap().iter()) {
+        for (s, n) in stalls
+            .iter_mut()
+            .zip(spec.bus.stalls.as_ref().unwrap().iter())
+        {
             *s += n;
         }
     }
     let all: u64 = stalls.iter().sum();
-    eprintln!("contention: {all} of {total} T-states, {:.1}%", all as f64 * 100.0 / total as f64);
-    let mut pages: Vec<(usize, u64)> = stalls.iter().copied().enumerate().filter(|(_, n)| *n > 0).collect();
+    eprintln!(
+        "contention: {all} of {total} T-states, {:.1}%",
+        all as f64 * 100.0 / total as f64
+    );
+    let mut pages: Vec<(usize, u64)> = stalls
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, n)| *n > 0)
+        .collect();
     pages.sort_by_key(|p| std::cmp::Reverse(p.1));
     for (page, n) in pages.iter().take(24) {
         eprintln!("  ${page:02X}00: {:.1}%", *n as f64 * 100.0 / total as f64);
