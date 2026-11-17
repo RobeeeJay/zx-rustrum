@@ -13,6 +13,10 @@ const AY_FREE_BIN: &str = "assemblies/trap-door/Trap Door AY free.bin";
 const AY_FREE_MAP: &str = "assemblies/trap-door/out/Trap Door AY free.map";
 const FAST_BIN: &str = "assemblies/trap-door/Trap Door AY fast.bin";
 const FAST_MAP: &str = "assemblies/trap-door/out/Trap Door AY fast.map";
+const PACED_BIN: &str = "assemblies/trap-door/Trap Door paced.bin";
+const PACED_MAP: &str = "assemblies/trap-door/out/Trap Door paced.map";
+/// The pace the user chose, frames a pass.
+const PACE: f64 = 7.0;
 /// Stage 4's steps alone, for measuring each.
 const FAST_STEPS: [(&str, &str); 4] = [
     (
@@ -259,10 +263,11 @@ fn play(
 }
 
 /// Whether the step from `before` arrived at the top of a pass. An interrupt
-/// taken with PC at main_pass returns to it, from the handler's RETI below
-/// $72A0, and is not a new pass: counted, it put every control a pass late.
+/// taken with PC at main_pass returns to it, through the handler's RETI ($ED
+/// $4D), and is not a new pass. The paced build jumps there from its waiting
+/// below $72A0, which is.
 fn arrived(spec: &Spectrum, before: u16, main_pass: u16) -> bool {
-    spec.cpu.pc == main_pass && before >= 0x72A0
+    spec.cpu.pc == main_pass && spec.bus.peek_raw(before) != 0xED
 }
 
 fn first_difference(a: &[Vec<u8>], b: &[Vec<u8>], addresses: &[u16]) -> Option<String> {
@@ -666,7 +671,7 @@ fn the_menu_tune_is_the_beeper_builds_note_for_note() {
 // state, screen included.
 #[test]
 fn the_fast_builds_play_the_same_game_pass_for_pass() {
-    let mut builds = vec![(FAST_BIN, FAST_MAP)];
+    let mut builds = vec![(FAST_BIN, FAST_MAP), (PACED_BIN, PACED_MAP)];
     builds.extend(FAST_STEPS);
     if !have(&[STAGE1_BIN, STAGE1_MAP, "roms/48.rom", "roms/128.rom"])
         || !STATES.iter().all(|s| have(&[s]))
@@ -868,6 +873,7 @@ fn how_fast_each_build_is() {
             FAST_STEPS[3].1,
         ),
         ("AY fast", FAST_BIN, FAST_MAP),
+        ("paced", PACED_BIN, PACED_MAP),
     ];
     let mut text = String::new();
     for state in STATES {
@@ -883,4 +889,135 @@ fn how_fast_each_build_is() {
     }
     std::fs::write("assemblies/trap-door/out/speed.txt", &text).unwrap();
     eprint!("{text}");
+}
+
+// Frames each pass takes, standing still, for the original and the stage 4
+// build: what stage 5's pace has to be chosen from. A measurement, run by hand.
+#[test]
+#[ignore]
+fn frames_a_pass() {
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    for (name, bin, map) in [
+        ("original", STAGE1_BIN, STAGE1_MAP),
+        ("AY fast", FAST_BIN, FAST_MAP),
+    ] {
+        let build = Build::load(bin, map);
+        let mut all = Vec::new();
+        for state in STATES {
+            let original = original_at_pass(state, &stage1);
+            let mut spec = carried(&original, &stage1, &build);
+            let frame = f64::from(spec.bus.model.frame_t());
+            let main_pass = build.at("main_pass");
+            let mut last = spec.bus.total_t();
+            while all.len() % 200 != 199 || all.is_empty() {
+                if spec.cpu.pc == main_pass + 3 {
+                    spec.bus.poke(CONTROLS, 0);
+                }
+                let before = spec.cpu.pc;
+                spec.step_instruction();
+                if arrived(&spec, before, main_pass) {
+                    all.push((spec.bus.total_t() - last) as f64 / frame);
+                    last = spec.bus.total_t();
+                }
+            }
+            all.push(0.0);
+        }
+        all.retain(|f| *f > 0.0);
+        all.sort_by(f64::total_cmp);
+        let at = |p: f64| all[((all.len() - 1) as f64 * p) as usize];
+        eprintln!(
+            "{name}: {} passes; quickest {:.1}, median {:.1}, 95% {:.1}, slowest {:.1} frames",
+            all.len(),
+            at(0.0),
+            at(0.5),
+            at(0.95),
+            at(1.0)
+        );
+    }
+}
+
+/// Frames each of `n` passes takes from `original`'s state, standing still, at
+/// `turbo` times the CPU's speed.
+fn pass_frames(
+    original: &Spectrum,
+    stage1: &Build,
+    build: &Build,
+    n: usize,
+    turbo: u32,
+) -> Vec<f64> {
+    let mut spec = carried(original, stage1, build);
+    spec.bus.turbo = turbo;
+    let frame = f64::from(spec.bus.model.frame_t());
+    let main_pass = build.at("main_pass");
+    let mut last = None;
+    let mut out = Vec::new();
+    while out.len() < n {
+        if spec.cpu.pc == main_pass + 3 {
+            spec.bus.poke(CONTROLS, 0);
+        }
+        let before = spec.cpu.pc;
+        spec.step_instruction();
+        if arrived(&spec, before, main_pass) {
+            let now = spec.bus.total_t();
+            if let Some(t) = last {
+                out.push((now - t) as f64 / frame);
+            }
+            last = Some(now);
+        }
+    }
+    out
+}
+
+// The point of pacing: a pass begins on the 7th interrupt after the last one
+// began, or at once if that one took longer, so the game is no faster than 7
+// frames a pass however quick the code. A pass after a slow one began part way
+// through a frame, and its 7th interrupt comes up to a frame sooner, so at 1x
+// a pass is held to more than 6 frames. Under the CPU turbo, at four times the
+// speed, every pass waits and takes exactly 7, where the stage 4 build ran
+// away at several passes a frame. A frame is counted in the machine's own
+// T-states, which the turbo leaves alone.
+#[test]
+fn the_paced_build_holds_seven_frames_a_pass() {
+    if !have(&[
+        STAGE1_BIN,
+        STAGE1_MAP,
+        PACED_BIN,
+        PACED_MAP,
+        FAST_BIN,
+        FAST_MAP,
+        "roms/48.rom",
+        "roms/128.rom",
+    ]) || !STATES.iter().all(|s| have(&[s]))
+    {
+        return;
+    }
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let (paced, fast) = (
+        Build::load(PACED_BIN, PACED_MAP),
+        Build::load(FAST_BIN, FAST_MAP),
+    );
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        let at_1x = pass_frames(&original, &stage1, &paced, 60, 1);
+        let quickest = at_1x.iter().fold(f64::MAX, |m, f| m.min(*f));
+        assert!(
+            quickest > PACE - 1.0,
+            "{state}: a pass took {quickest:.2} frames at 1x"
+        );
+        let at_4x = pass_frames(&original, &stage1, &paced, 60, 4);
+        assert!(
+            at_4x.iter().all(|f| (f - PACE).abs() < 0.05),
+            "{state}: at 4x the passes took {at_4x:.2?} frames"
+        );
+        let unpaced = pass_frames(&original, &stage1, &fast, 60, 4);
+        let mean = unpaced.iter().sum::<f64>() / unpaced.len() as f64;
+        eprintln!(
+            "{state}: paced, quickest {quickest:.2} frames at 1x, 7 at 4x; the stage 4 build at 4x \
+             a mean {mean:.2}"
+        );
+        assert!(
+            mean < PACE / 2.0,
+            "{state}: the stage 4 build at 4x took {mean:.2} frames a pass"
+        );
+    }
 }
