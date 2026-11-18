@@ -13,6 +13,9 @@ const AY_FREE_BIN: &str = "assemblies/trap-door/Trap Door AY free.bin";
 const AY_FREE_MAP: &str = "assemblies/trap-door/out/Trap Door AY free.map";
 const FAST_BIN: &str = "assemblies/trap-door/Trap Door AY fast.bin";
 const FAST_MAP: &str = "assemblies/trap-door/out/Trap Door AY fast.map";
+/// Stage 6: the fast build with a replay cache in bank 6 (cache.py).
+const CACHED_BIN: &str = "assemblies/trap-door/Trap Door AY cached.bin";
+const CACHED_MAP: &str = "assemblies/trap-door/out/Trap Door AY cached.map";
 const PACED_BIN: &str = "assemblies/trap-door/Trap Door paced.bin";
 const PACED_MAP: &str = "assemblies/trap-door/out/Trap Door paced.map";
 /// The pace the user chose, frames a pass: 7 at first, 6 once the unpaced
@@ -238,6 +241,14 @@ fn compared(a: &Build, b: &Build) -> Vec<u16> {
                 ("fast_show_check", 1),
                 ("l_E7D2", 1),
                 ("l_E7D2", 2),
+                // The cache's variables above the stack, which the builds
+                // without it have as zeros.
+                ("cache_ready", 0),
+                ("cache_left", 0),
+                ("cache_left", 1),
+                ("cache_impure", 0),
+                ("cache_impure", 1),
+                ("cache_recording", 0),
             ]
             .iter()
             .filter_map(|(n, o)| x.labels.get(*n).map(|r| r + o))
@@ -431,8 +442,9 @@ const RATE: f64 = 48_000.0;
 /// The effect asked for, which play_effect plays and clears.
 const EFFECT: u16 = 0x7309;
 /// Two bytes nothing uses, below the stack and above the AY's driver, where a
-/// machine is parked in JR $ once the call under test returns.
-const PARK: u16 = 0x6300;
+/// machine is parked in JR $ once the call under test returns. Past $6313,
+/// where the driver ends now that stage 6's cache and the pace are in it.
+const PARK: u16 = 0x6360;
 
 /// Calls `at` and runs until it returns.
 fn call(spec: &mut Spectrum, at: u16) {
@@ -703,7 +715,11 @@ fn the_menu_tune_is_the_beeper_builds_note_for_note() {
 // state, screen included.
 #[test]
 fn the_fast_builds_play_the_same_game_pass_for_pass() {
-    let mut builds = vec![(FAST_BIN, FAST_MAP), (PACED_BIN, PACED_MAP)];
+    let mut builds = vec![
+        (FAST_BIN, FAST_MAP),
+        (CACHED_BIN, CACHED_MAP),
+        (PACED_BIN, PACED_MAP),
+    ];
     builds.extend(FAST_STEPS);
     if !have(&[STAGE1_BIN, STAGE1_MAP, "roms/48.rom", "roms/128.rom"])
         || !STATES.iter().all(|s| have(&[s]))
@@ -749,6 +765,8 @@ fn the_ay_builds_stack_stays_clear_of_its_driver() {
         STAGE1_MAP,
         AY_FREE_BIN,
         AY_FREE_MAP,
+        PACED_BIN,
+        PACED_MAP,
         "roms/48.rom",
         "roms/128.rom",
     ]) || !STATES.iter().all(|s| have(&[s]))
@@ -756,48 +774,52 @@ fn the_ay_builds_stack_stays_clear_of_its_driver() {
         return;
     }
     let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
-    let free = Build::load(AY_FREE_BIN, AY_FREE_MAP);
-    let (end, handler) = (free.at("driver_end"), free.at("ay_interrupt"));
-    let main_pass = free.at("main_pass");
-    let mut deepest = STACK_TOP;
-    for state in STATES {
-        let original = original_at_pass(state, &stage1);
-        let mut spec = carried(&original, &stage1, &free);
-        for a in end..spec.cpu.sp {
-            spec.bus.poke(a, 0xA5);
-        }
-        let held = controls(PASSES);
-        let (mut passes, mut taken) = (0, 0usize);
-        while passes < PASSES {
-            if spec.cpu.pc == main_pass + 3 {
-                spec.bus.poke(CONTROLS, held[passes]);
+    // The AY build, and the paced one the tape carries, whose driver block
+    // holds stage 6's cache and whose cache calls go deeper.
+    for (bin, map) in [(AY_FREE_BIN, AY_FREE_MAP), (PACED_BIN, PACED_MAP)] {
+        let free = Build::load(bin, map);
+        let (end, handler) = (free.at("driver_end"), free.at("ay_interrupt"));
+        let main_pass = free.at("main_pass");
+        let mut deepest = STACK_TOP;
+        for state in STATES {
+            let original = original_at_pass(state, &stage1);
+            let mut spec = carried(&original, &stage1, &free);
+            for a in end..spec.cpu.sp {
+                spec.bus.poke(a, 0xA5);
             }
-            let before = spec.cpu.pc;
-            spec.step_instruction();
-            taken += usize::from(spec.cpu.pc == handler);
-            if arrived(&spec, before, main_pass) {
-                assert!(spec.cpu.iff1, "{state}: interrupts off at pass {passes}");
-                passes += 1;
+            let held = controls(PASSES);
+            let (mut passes, mut taken) = (0, 0usize);
+            while passes < PASSES {
+                if spec.cpu.pc == main_pass + 3 {
+                    spec.bus.poke(CONTROLS, held[passes]);
+                }
+                let before = spec.cpu.pc;
+                spec.step_instruction();
+                taken += usize::from(spec.cpu.pc == handler);
+                if arrived(&spec, before, main_pass) {
+                    assert!(spec.cpu.iff1, "{state}: interrupts off at pass {passes}");
+                    passes += 1;
+                }
             }
+            let low = (end..STACK_TOP)
+                .find(|&a| spec.bus.peek_raw(a) != 0xA5)
+                .unwrap();
+            deepest = deepest.min(low);
+            assert!(
+                taken > PASSES,
+                "{state}: the handler ran {taken} times in {PASSES} passes"
+            );
         }
-        let low = (end..STACK_TOP)
-            .find(|&a| spec.bus.peek_raw(a) != 0xA5)
-            .unwrap();
-        deepest = deepest.min(low);
+        eprintln!(
+        "{bin}: the stack reached ${deepest:04X}; the driver ends at ${end:04X}, {} bytes below",
+        deepest - end
+    );
         assert!(
-            taken > PASSES,
-            "{state}: the handler ran {taken} times in {PASSES} passes"
+            deepest - end >= 64,
+            "the stack came within {} bytes of the driver",
+            deepest - end
         );
     }
-    eprintln!(
-        "the stack reached ${deepest:04X}; the driver ends at ${end:04X}, {} bytes below",
-        deepest - end
-    );
-    assert!(
-        deepest - end >= 64,
-        "the stack came within {} bytes of the driver",
-        deepest - end
-    );
 }
 
 /// Labels by address, for charging time to the routine it was spent in.
@@ -920,6 +942,7 @@ fn how_fast_each_build_is() {
             FAST_STEPS[6].1,
         ),
         ("AY fast", FAST_BIN, FAST_MAP),
+        ("AY cached", CACHED_BIN, CACHED_MAP),
         ("paced", PACED_BIN, PACED_MAP),
     ];
     let mut text = String::new();
@@ -947,6 +970,8 @@ fn frames_a_pass() {
     for (name, bin, map) in [
         ("original", STAGE1_BIN, STAGE1_MAP),
         ("AY fast", FAST_BIN, FAST_MAP),
+        ("AY cached", CACHED_BIN, CACHED_MAP),
+        ("paced", PACED_BIN, PACED_MAP),
     ] {
         let build = Build::load(bin, map);
         let mut all = Vec::new();
@@ -1452,4 +1477,270 @@ fn how_many_objects_draw_what_they_drew_before() {
         "{objects} objects drawn; the same as the pass before {same}, and with no side effects {same_pure}; \
          {same_cells} of {cells} cells drawn by those"
     );
+}
+
+// Whether a cache of each object's drawing, keyed on what its run depends on,
+// would be exact, and what it would hold. A run is pure when none of the
+// commands with side effects or outside inputs ran (random, sound, the
+// rewriting ones, Berk's state). Its key is its program, its origin, and the
+// character set and fixed attribute it starts with; its cells are (offset in
+// the buffer, set, character, attribute before blending, whether it blends).
+// A pure run whose key is the same as its record's last pure run but whose
+// cells differ means the key misses an input, and a cache on it would not be
+// exact. With WALKING set, the comparison's controls. A measurement, run by
+// hand.
+#[test]
+#[ignore]
+fn what_a_replay_cache_would_hold() {
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let fast = Build::load(FAST_BIN, FAST_MAP);
+    let draw = fast.at("draw_object");
+    let attribute = fast.at("picture_cell_attribute");
+    let impure: Vec<u16> = [
+        "pc_random_skip",
+        "pc_sound",
+        "pc_cycle",
+        "pc_random_byte",
+        "pc_choose_random",
+        "pc_cycle_count",
+        "pc_random_jump",
+        "pc_if_berk_flag4",
+        "pc_choose_by_state",
+    ]
+    .iter()
+    .map(|n| fast.at(n))
+    .collect();
+    let (cell_set, fixed, view_left) =
+        (fast.at("cell_set"), fast.at("l_7308"), fast.at("view_left"));
+    let main_pass = fast.at("main_pass");
+    let (repeat_count, repeat_start) = (fast.at("repeat_count"), fast.at("repeat_start"));
+    let walking = std::env::var("WALKING").is_ok();
+    let (mut objects, mut pure, mut hits, mut wrong, mut cells, mut hit_cells) =
+        (0u64, 0, 0, 0, 0u64, 0u64);
+    let mut read_changed = 0u64;
+    let (mut most_cells, mut most_records, mut most_held, mut most_pass_cells) =
+        (0usize, 0usize, 0usize, 0u64);
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        let mut spec = carried(&original, &stage1, &fast);
+        type Key = (u16, u8, u8, u8, u8, u8, u16);
+        type Cell = (u16, u8, u8, u8, bool);
+        type Read = std::collections::BTreeMap<u16, u8>;
+        let mut last: std::collections::HashMap<u16, (Key, Vec<Cell>, Read)> = Default::default();
+        let held = controls(100);
+        let mut n = 0;
+        let mut pass_cells = 0u64;
+        while n < 100 {
+            if spec.cpu.pc == main_pass + 3 {
+                spec.bus.poke(CONTROLS, if walking { held[n] } else { 0 });
+            }
+            if spec.cpu.pc == draw {
+                let ix = spec.cpu.ix;
+                let peek = |a: u16| spec.bus.peek_raw(a);
+                let key: Key = (
+                    u16::from_le_bytes([peek(ix + 0x0A), peek(ix + 0x0B)]),
+                    peek(ix + 5).wrapping_sub(0x14),
+                    peek(ix + 7).wrapping_sub(peek(view_left)),
+                    peek(cell_set),
+                    peek(fixed),
+                    peek(repeat_count),
+                    u16::from_le_bytes([peek(repeat_start), peek(repeat_start + 1)]),
+                );
+                let sp = spec.cpu.sp;
+                let at_start: Vec<u8> = (0..=0xFFFFu16).map(|a| spec.bus.peek_raw(a)).collect();
+                let (mut clean, mut drawn, mut read) = (true, Vec::new(), Read::new());
+                let mut previous = draw;
+                loop {
+                    let pc = spec.cpu.pc;
+                    let hl = spec.cpu.hl();
+                    // The AY's interrupt can land anywhere in here, and its
+                    // RETI comes back to the instruction it interrupted: the
+                    // first count took that for a second cell. Below $7000 is
+                    // the driver's, and neither its reads nor a return from it
+                    // are the interpreter's.
+                    let ours = pc >= 0x7000;
+                    // The program bytes it reads, near enough: HL is the
+                    // program everywhere but the row lookup.
+                    if ours && !(0x63A0..0x72A0).contains(&hl) && !(0xE500..0xE700).contains(&hl) {
+                        read.entry(hl).or_insert(spec.bus.peek_raw(hl));
+                    }
+                    if pc == attribute && previous >= 0x7000 {
+                        let base = u16::from_le_bytes([
+                            spec.bus.peek_raw(DRAW_BUFFER),
+                            spec.bus.peek_raw(DRAW_BUFFER + 1),
+                        ]);
+                        let de = spec.cpu.de();
+                        let a = spec.cpu.a;
+                        let blends = a & 0x38 == 0 && spec.bus.peek_raw(spec.cpu.hl()) & 0x80 == 0;
+                        drawn.push((
+                            de.wrapping_sub(2).wrapping_sub(base),
+                            spec.bus.peek_raw(de.wrapping_sub(2)),
+                            spec.bus.peek_raw(de.wrapping_sub(1)),
+                            a,
+                            blends,
+                        ));
+                    }
+                    clean &= !impure.contains(&pc);
+                    previous = pc;
+                    if std::env::var("TRACE").is_ok_and(|t| u16::from_str_radix(&t, 16) == Ok(ix)) {
+                        eprintln!(
+                            "TRACE {n} {pc:04X} A{:02X} BC{:04X} DE{:04X} HL{:04X} F{:02X}",
+                            spec.cpu.a,
+                            spec.cpu.bc(),
+                            spec.cpu.de(),
+                            hl,
+                            spec.cpu.f
+                        );
+                    }
+                    spec.step_instruction();
+                    if spec.cpu.sp > sp {
+                        break;
+                    }
+                }
+                objects += 1;
+                cells += drawn.len() as u64;
+                pass_cells += drawn.len() as u64;
+                most_cells = most_cells.max(drawn.len());
+                if clean {
+                    pure += 1;
+                    if let Some((k, c, r)) = last.get(&ix) {
+                        let changed: Vec<String> = r
+                            .iter()
+                            .filter(|(a, v)| at_start[**a as usize] != **v)
+                            .map(|(a, v)| {
+                                format!("${a:04X} {v:02X}->{:02X}", at_start[*a as usize])
+                            })
+                            .collect();
+                        if *k == key {
+                            hits += 1;
+                            hit_cells += drawn.len() as u64;
+                            read_changed += u64::from(!changed.is_empty());
+                            if !changed.is_empty() && std::env::var("SHOW_READS").is_ok() {
+                                eprintln!("READ ${ix:04X} {key:04X?} {changed:?}");
+                            }
+                            if *c != drawn {
+                                wrong += 1;
+                                let at = c.iter().zip(&drawn).position(|(a, b)| a != b);
+                                eprintln!(
+                                    "{state}: record ${ix:04X}, key {key:04X?}: the same key drew different cells; \
+                                     read bytes changed: {changed:?}; {} cells then, {} now, first difference at {at:?}: \
+                                     {:04X?} then, {:04X?} now",
+                                    c.len(),
+                                    drawn.len(),
+                                    at.map(|i| c[i]),
+                                    at.map(|i| drawn[i])
+                                );
+                            }
+                        }
+                    }
+                    last.insert(ix, (key, drawn, read));
+                } else {
+                    last.remove(&ix);
+                }
+                most_records = most_records.max(last.len());
+                most_held = most_held.max(last.values().map(|(_, c, _)| c.len()).sum());
+                continue;
+            }
+            let before = spec.cpu.pc;
+            spec.step_instruction();
+            if arrived(&spec, before, main_pass) {
+                n += 1;
+                most_pass_cells = most_pass_cells.max(pass_cells);
+                pass_cells = 0;
+            }
+        }
+    }
+    eprintln!(
+        "{objects} objects drawn, {pure} pure; {hits} with the key of their record's last pure run, \
+         {wrong} of them drawing different cells, {read_changed} with a byte they read changed; {hit_cells} of {cells} cells replayable; \
+         most cells an object {most_cells}, a pass {most_pass_cells}; most records held {most_records}, \
+         most cells held {most_held}"
+    );
+}
+
+// What the replay cache does over 300 passes from each state, standing and
+// with the comparison's controls: lookups put back, runs recorded and kept,
+// runs with a side effect, records left alone, and the cache started again;
+// and cells put back against cells the interpreter drew. A measurement, run
+// by hand.
+#[test]
+#[ignore]
+fn what_the_cache_does() {
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let cached = Build::load(CACHED_BIN, CACHED_MAP);
+    let at = |n: &str| cached.at(n);
+    let (put_back, keep, forget, clear, replay, cell, plain) = (
+        at("cache_lookup_put_back"),
+        at("cache_keep"),
+        at("cache_forget"),
+        at("cache_clear"),
+        at("cache_replay"),
+        at("picture_cell_attribute"),
+        at("cache_lookup_no_slot"),
+    );
+    let main_pass = at("main_pass");
+    const IMPURE_NAMES: [&str; 9] = [
+        "pc_random_skip",
+        "pc_sound",
+        "pc_cycle",
+        "pc_random_byte",
+        "pc_choose_random",
+        "pc_cycle_count",
+        "pc_random_jump",
+        "pc_if_berk_flag4",
+        "pc_choose_by_state",
+    ];
+    let impure_at: Vec<u16> = IMPURE_NAMES.iter().map(|n| at(n)).collect();
+    for walking in [false, true] {
+        for state in STATES {
+            let original = original_at_pass(state, &stage1);
+            let mut spec = carried(&original, &stage1, &cached);
+            let held = controls(PASSES);
+            let mut counts = [0u64; 7];
+            let mut n = 0;
+            let mut previous = 0u16;
+            let mut impure: std::collections::BTreeMap<(&str, u16, u16), u32> = Default::default();
+            while n < PASSES {
+                if spec.cpu.pc == main_pass + 3 {
+                    spec.bus.poke(CONTROLS, if walking { held[n] } else { 0 });
+                }
+                let pc = spec.cpu.pc;
+                // Not on the way back from the AY's interrupt.
+                if !(0x5C80..0x6000).contains(&previous) {
+                    for (i, a) in [put_back, keep, forget, clear, replay, cell, plain]
+                        .iter()
+                        .enumerate()
+                    {
+                        counts[i] += u64::from(pc == *a);
+                    }
+                }
+                if let Some(i) = impure_at.iter().position(|a| *a == pc) {
+                    *impure
+                        .entry((IMPURE_NAMES[i], spec.cpu.ix, spec.cpu.hl()))
+                        .or_insert(0u32) += 1;
+                }
+                previous = pc;
+                spec.step_instruction();
+                if arrived(&spec, pc, main_pass) {
+                    n += 1;
+                }
+            }
+            if std::env::var("WHICH").is_ok() {
+                eprintln!("{state}: impure by command and record: {impure:?}");
+            }
+            let per = |x: u64| x as f64 / PASSES as f64;
+            eprintln!(
+                "{state} {}: a pass, {:.1} put back, {:.1} kept, {:.1} with a side effect, \
+                 {:.1} looked up with no slot; cleared {} times; {:.0} cells put back, {:.0} drawn",
+                if walking { "walking" } else { "standing" },
+                per(counts[0]),
+                per(counts[1]),
+                per(counts[2]),
+                per(counts[6]),
+                counts[3],
+                per(counts[4]),
+                per(counts[5])
+            );
+        }
+    }
 }
