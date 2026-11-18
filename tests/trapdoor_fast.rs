@@ -1303,3 +1303,152 @@ fn which_picture_commands_run() {
         eprintln!("{name}: {h}");
     }
 }
+
+// Whether drawing an object can be skipped: its picture program may call
+// random, which steps the game's one random seed, or write into itself (a
+// cycle's place, a random jump's count), and either makes the next pass
+// different if the program is not run. Counted per object drawn, standing
+// still. A measurement, run by hand.
+#[test]
+#[ignore]
+fn what_drawing_an_object_changes() {
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let fast = Build::load(FAST_BIN, FAST_MAP);
+    let (draw, random) = (fast.at("draw_object"), fast.at("random"));
+    let main_pass = fast.at("main_pass");
+    let (mut objects, mut calling, mut writing, mut either, mut passes) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        let mut spec = carried(&original, &stage1, &fast);
+        let mut n = 0;
+        while n < 100 {
+            if spec.cpu.pc == main_pass + 3 {
+                spec.bus.poke(CONTROLS, 0);
+            }
+            if spec.cpu.pc == draw {
+                // Run this one object, watching what it does.
+                objects += 1;
+                let sp = spec.cpu.sp;
+                let before: Vec<u8> = (0x9208u16..0xFFFF).map(|a| spec.bus.peek_raw(a)).collect();
+                let mut called = false;
+                loop {
+                    spec.step_instruction();
+                    called |= spec.cpu.pc == random;
+                    if spec.cpu.sp > sp {
+                        break;
+                    }
+                }
+                let wrote = (0x9208u16..0xFFFF)
+                    .zip(&before)
+                    .any(|(a, b)| spec.bus.peek_raw(a) != *b && !(0xE600..0xE800).contains(&a));
+                calling += u64::from(called);
+                writing += u64::from(wrote);
+                either += u64::from(called || wrote);
+                continue;
+            }
+            let before = spec.cpu.pc;
+            spec.step_instruction();
+            if arrived(&spec, before, main_pass) {
+                n += 1;
+                passes += 1;
+            }
+        }
+    }
+    let per = |x: u64| x as f64 / passes as f64;
+    eprintln!(
+        "objects drawn {:.1} a pass; calling random {:.1}; writing into a program {:.1}; either {:.1}",
+        per(objects),
+        per(calling),
+        per(writing),
+        per(either)
+    );
+}
+
+// The most that remembering an object's drawing could save: per object drawn,
+// whether it put exactly the same cells in the buffer as the same record did
+// the pass before (every (address, set, character, attribute) it wrote, in
+// order), and whether it had no side effects (no random, no writing into a
+// program). Standing still, or with WALKING set, with the comparison's
+// controls. A measurement, run by hand.
+#[test]
+#[ignore]
+fn how_many_objects_draw_what_they_drew_before() {
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let fast = Build::load(FAST_BIN, FAST_MAP);
+    let (draw, random, set) = (
+        fast.at("draw_object"),
+        fast.at("random"),
+        fast.at("picture_attribute_set"),
+    );
+    let main_pass = fast.at("main_pass");
+    let (mut objects, mut same, mut same_pure, mut cells, mut same_cells) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        let mut spec = carried(&original, &stage1, &fast);
+        let mut last: std::collections::HashMap<u16, Vec<u32>> = Default::default();
+        let walking = std::env::var("WALKING").is_ok();
+        let held = controls(100);
+        let mut n = 0;
+        while n < 100 {
+            if spec.cpu.pc == main_pass + 3 {
+                spec.bus.poke(CONTROLS, if walking { held[n] } else { 0 });
+            }
+            if spec.cpu.pc == draw {
+                let record = spec.cpu.ix;
+                let sp = spec.cpu.sp;
+                let before: Vec<u8> = (0x9208u16..0xFFFF).map(|a| spec.bus.peek_raw(a)).collect();
+                let (mut called, mut wrote) = (false, Vec::new());
+                loop {
+                    if spec.cpu.pc == set {
+                        // Where in the buffer, not which buffer: the two
+                        // alternate, so an address never repeats a pass on.
+                        let draw = u16::from_le_bytes([
+                            spec.bus.peek_raw(DRAW_BUFFER),
+                            spec.bus.peek_raw(DRAW_BUFFER + 1),
+                        ]);
+                        let de = spec.cpu.de().wrapping_sub(draw);
+                        let a = spec.cpu.a;
+                        let s = spec.bus.peek_raw(spec.cpu.de().wrapping_sub(2));
+                        let c = spec.bus.peek_raw(spec.cpu.de().wrapping_sub(1));
+                        wrote.push(
+                            u32::from(de) << 16
+                                ^ u32::from(s) << 16
+                                ^ u32::from(c) << 8
+                                ^ u32::from(a),
+                        );
+                    }
+                    spec.step_instruction();
+                    called |= spec.cpu.pc == random;
+                    if spec.cpu.sp > sp {
+                        break;
+                    }
+                }
+                let changed_program = (0x9208u16..0xFFFF)
+                    .zip(&before)
+                    .any(|(a, b)| spec.bus.peek_raw(a) != *b && !(0xE600..0xE800).contains(&a));
+                objects += 1;
+                cells += wrote.len() as u64;
+                if last.get(&record) == Some(&wrote) {
+                    same += 1;
+                    if !called && !changed_program {
+                        same_pure += 1;
+                        same_cells += wrote.len() as u64;
+                    }
+                }
+                last.insert(record, wrote);
+                continue;
+            }
+            let before = spec.cpu.pc;
+            spec.step_instruction();
+            if arrived(&spec, before, main_pass) {
+                n += 1;
+            }
+        }
+    }
+    eprintln!(
+        "{objects} objects drawn; the same as the pass before {same}, and with no side effects {same_pure}; \
+         {same_cells} of {cells} cells drawn by those"
+    );
+}
