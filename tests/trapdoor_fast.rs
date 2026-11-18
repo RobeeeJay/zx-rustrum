@@ -18,7 +18,7 @@ const PACED_MAP: &str = "assemblies/trap-door/out/Trap Door paced.map";
 /// The pace the user chose, frames a pass.
 const PACE: f64 = 7.0;
 /// Stage 4's steps alone, for measuring each.
-const FAST_STEPS: [(&str, &str); 6] = [
+const FAST_STEPS: [(&str, &str); 7] = [
     (
         "assemblies/trap-door/out/fast1.bin",
         "assemblies/trap-door/out/fast1.map",
@@ -42,6 +42,10 @@ const FAST_STEPS: [(&str, &str); 6] = [
     (
         "assemblies/trap-door/out/fast6.bin",
         "assemblies/trap-door/out/fast6.map",
+    ),
+    (
+        "assemblies/trap-door/out/fast7.bin",
+        "assemblies/trap-door/out/fast7.map",
     ),
 ];
 /// States from the recording, the original in play.
@@ -228,9 +232,14 @@ fn compared(a: &Build, b: &Build) -> Vec<u16> {
     let rewritten: Vec<u16> = [a, b]
         .iter()
         .flat_map(|x| {
-            ["row_table", "fast_show_check"]
-                .iter()
-                .filter_map(|n| x.labels.get(*n).map(|r| r + 1))
+            [
+                ("row_table", 1),
+                ("fast_show_check", 1),
+                ("l_E7D2", 1),
+                ("l_E7D2", 2),
+            ]
+            .iter()
+            .filter_map(|(n, o)| x.labels.get(*n).map(|r| r + o))
         })
         .collect();
     (0x4000u16..0x5B00)
@@ -904,6 +913,11 @@ fn how_fast_each_build_is() {
             FAST_STEPS[5].0,
             FAST_STEPS[5].1,
         ),
+        (
+            "fast steps 3 and 7, the program in HL",
+            FAST_STEPS[6].0,
+            FAST_STEPS[6].1,
+        ),
         ("AY fast", FAST_BIN, FAST_MAP),
         ("paced", PACED_BIN, PACED_MAP),
     ];
@@ -1244,5 +1258,48 @@ fn where_the_interpreter_spends_its_time() {
             name.1,
             pc - name.0
         );
+    }
+}
+
+// Which picture commands the pass-for-pass test runs: a command it never runs
+// is checked only by reading. A measurement, run by hand.
+#[test]
+#[ignore]
+fn which_picture_commands_run() {
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let fast = Build::load(FAST_BIN, FAST_MAP);
+    let names: Vec<(String, u16)> = {
+        let mut v: Vec<_> = fast
+            .labels
+            .iter()
+            .filter(|(n, _)| n.starts_with("pc_"))
+            .map(|(n, a)| (n.clone(), *a))
+            .collect();
+        v.sort_by_key(|x| x.1);
+        v
+    };
+    let mut hits = vec![0u64; names.len()];
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        let mut spec = carried(&original, &stage1, &fast);
+        let main_pass = fast.at("main_pass");
+        let held = controls(PASSES);
+        let mut n = 0;
+        while n < PASSES {
+            if spec.cpu.pc == main_pass + 3 {
+                spec.bus.poke(CONTROLS, held[n]);
+            }
+            let before = spec.cpu.pc;
+            if let Some(i) = names.iter().position(|(_, a)| *a == before) {
+                hits[i] += 1;
+            }
+            spec.step_instruction();
+            if arrived(&spec, before, main_pass) {
+                n += 1;
+            }
+        }
+    }
+    for ((name, _), h) in names.iter().zip(&hits) {
+        eprintln!("{name}: {h}");
     }
 }
