@@ -18,7 +18,7 @@ const PACED_MAP: &str = "assemblies/trap-door/out/Trap Door paced.map";
 /// The pace the user chose, frames a pass.
 const PACE: f64 = 7.0;
 /// Stage 4's steps alone, for measuring each.
-const FAST_STEPS: [(&str, &str); 4] = [
+const FAST_STEPS: [(&str, &str); 6] = [
     (
         "assemblies/trap-door/out/fast1.bin",
         "assemblies/trap-door/out/fast1.map",
@@ -34,6 +34,14 @@ const FAST_STEPS: [(&str, &str); 4] = [
     (
         "assemblies/trap-door/out/fast4.bin",
         "assemblies/trap-door/out/fast4.map",
+    ),
+    (
+        "assemblies/trap-door/out/fast5.bin",
+        "assemblies/trap-door/out/fast5.map",
+    ),
+    (
+        "assemblies/trap-door/out/fast6.bin",
+        "assemblies/trap-door/out/fast6.map",
     ),
 ];
 /// States from the recording, the original in play.
@@ -219,7 +227,11 @@ fn compared(a: &Build, b: &Build) -> Vec<u16> {
     // Operands the builds' own code rewrites, which may match by chance.
     let rewritten: Vec<u16> = [a, b]
         .iter()
-        .filter_map(|x| x.labels.get("row_table").map(|r| r + 1))
+        .flat_map(|x| {
+            ["row_table", "fast_show_check"]
+                .iter()
+                .filter_map(|n| x.labels.get(*n).map(|r| r + 1))
+        })
         .collect();
     (0x4000u16..0x5B00)
         .chain(STACK_TOP..sound)
@@ -241,6 +253,16 @@ fn play(
     addresses: &[u16],
     passes: usize,
 ) -> (Vec<Vec<u8>>, u64) {
+    play_on(&mut spec, build, addresses, passes)
+}
+
+/// The same, on a machine that is kept.
+fn play_on(
+    spec: &mut Spectrum,
+    build: &Build,
+    addresses: &[u16],
+    passes: usize,
+) -> (Vec<Vec<u8>>, u64) {
     let main_pass = build.at("main_pass");
     let after_controls = main_pass + 3;
     let held = controls(passes);
@@ -255,8 +277,8 @@ fn play(
         spec.step_instruction();
         steps += 1;
         assert!(steps < 4_000_000_000, "the game stopped making passes");
-        if arrived(&spec, before, main_pass) {
-            out.push(comparable(&spec, addresses));
+        if arrived(spec, before, main_pass) {
+            out.push(comparable(spec, addresses));
         }
     }
     (out, spec.bus.total_t() - start)
@@ -872,6 +894,16 @@ fn how_fast_each_build_is() {
             FAST_STEPS[3].0,
             FAST_STEPS[3].1,
         ),
+        (
+            "fast step 5, same cells left",
+            FAST_STEPS[4].0,
+            FAST_STEPS[4].1,
+        ),
+        (
+            "fast steps 3 and 6, the step in B",
+            FAST_STEPS[5].0,
+            FAST_STEPS[5].1,
+        ),
         ("AY fast", FAST_BIN, FAST_MAP),
         ("paced", PACED_BIN, PACED_MAP),
     ];
@@ -1069,5 +1101,148 @@ fn where_the_contention_is() {
     pages.sort_by_key(|p| std::cmp::Reverse(p.1));
     for (page, n) in pages.iter().take(24) {
         eprintln!("  ${page:02X}00: {:.1}%", *n as f64 * 100.0 / total as f64);
+    }
+}
+
+// What a pass of the stage 4 build does, counted by where execution goes:
+// cells the interpreter puts in the buffer, cells off the screen it steps
+// over, commands, and in the comparison the blank cells (attribute written),
+// the cells drawn and the cells left alone. A measurement, run by hand.
+#[test]
+#[ignore]
+fn what_a_pass_draws() {
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let fast = Build::load(FAST_BIN, FAST_MAP);
+    let watch = [
+        "picture_row_found",
+        "cell_off_screen",
+        "picture_command",
+        "fast_show_blank",
+        "fast_show_draw",
+        "fast_show_next",
+        "draw_object",
+        "draw_cell_mirrored",
+    ];
+    let at: Vec<u16> = watch.iter().map(|n| fast.at(n)).collect();
+    let mut counts = vec![0u64; watch.len()];
+    let mut passes = 0u64;
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        let mut spec = carried(&original, &stage1, &fast);
+        let main_pass = fast.at("main_pass");
+        let mut n = 0;
+        while n < 100 {
+            if spec.cpu.pc == main_pass + 3 {
+                spec.bus.poke(CONTROLS, 0);
+            }
+            let before = spec.cpu.pc;
+            if let Some(i) = at.iter().position(|&a| a == before) {
+                counts[i] += 1;
+            }
+            spec.step_instruction();
+            if arrived(&spec, before, main_pass) {
+                n += 1;
+            }
+        }
+        passes += 100;
+    }
+    for (name, c) in watch.iter().zip(&counts) {
+        eprintln!("{name}: {:.1} a pass", *c as f64 / passes as f64);
+    }
+}
+
+// Step 5 leaves a cell alone when it is the same in both buffers, trusting the
+// screen to hold its attribute already. flash_screen breaks that: it sets
+// every attribute, then clears both buffers, and every blank cell has to be
+// written again. clear_buffers raises the flag that makes the next comparison
+// do it. A flash part way through a game, then 40 passes: the screen must
+// come back as stage 1's does.
+#[test]
+fn the_screen_comes_back_after_a_flash() {
+    let builds = [(FAST_BIN, FAST_MAP), FAST_STEPS[4]];
+    if !have(&[
+        STAGE1_BIN,
+        STAGE1_MAP,
+        STATES[0],
+        "roms/48.rom",
+        "roms/128.rom",
+    ]) || !builds.iter().all(|(b, m)| have(&[b, m]))
+    {
+        return;
+    }
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let original = original_at_pass(STATES[0], &stage1);
+    let flashed = |build: &Build, addresses: &[u16]| {
+        let mut spec = carried(&original, &stage1, build);
+        let (before, _) = play_on(&mut spec, build, addresses, 10);
+        spec.cpu.a = 0x3F;
+        call(&mut spec, build.at("flash_screen"));
+        let (after, _) = play_on(&mut spec, build, addresses, 40);
+        before.into_iter().chain(after).collect::<Vec<_>>()
+    };
+    for (bin, map) in builds {
+        let fast = Build::load(bin, map);
+        let addresses = compared(&stage1, &fast);
+        let want = flashed(&stage1, &addresses);
+        let got = flashed(&fast, &addresses);
+        if let Some(d) = first_difference(&want, &got, &addresses) {
+            panic!("{bin}: {d}");
+        }
+    }
+}
+
+// The picture interpreter's time by instruction, for the whole stage 4 build
+// standing still: which instructions of the cell's path, and which commands,
+// the 48% goes to. A measurement, run by hand.
+#[test]
+#[ignore]
+fn where_the_interpreter_spends_its_time() {
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let fast = Build::load(FAST_BIN, FAST_MAP);
+    let names = routine_names(&fast);
+    let keys: Vec<u16> = names.iter().map(|(a, _)| *a).collect();
+    let (lo, hi) = (fast.at("draw_object"), fast.at("picture_commands"));
+    let mut by_pc: std::collections::BTreeMap<u16, (u64, u64)> = Default::default();
+    let (mut total, mut inside) = (0u64, 0u64);
+    for state in STATES {
+        let original = original_at_pass(state, &stage1);
+        let mut spec = carried(&original, &stage1, &fast);
+        let main_pass = fast.at("main_pass");
+        let mut n = 0;
+        while n < 100 {
+            if spec.cpu.pc == main_pass + 3 {
+                spec.bus.poke(CONTROLS, 0);
+            }
+            let pc = spec.cpu.pc;
+            let t = spec.bus.total_t();
+            spec.step_instruction();
+            let dt = spec.bus.total_t() - t;
+            total += dt;
+            let name = &names[keys.partition_point(|&a| a <= pc).max(1) - 1].1;
+            if (lo..hi).contains(&pc) || name.starts_with("pc_") {
+                inside += dt;
+                let e = by_pc.entry(pc).or_default();
+                e.0 += dt;
+                e.1 += 1;
+            }
+            if arrived(&spec, pc, main_pass) {
+                n += 1;
+            }
+        }
+    }
+    eprintln!(
+        "the interpreter and its commands: {:.1}% of the time",
+        inside as f64 * 100.0 / total as f64
+    );
+    let mut rows: Vec<_> = by_pc.into_iter().collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
+    for (pc, (t, n)) in rows.iter().take(40) {
+        let name = &names[keys.partition_point(|&a| a <= *pc).max(1) - 1];
+        eprintln!(
+            "  ${pc:04X} {:>5.2}% {n:>8}x  {}+{}",
+            *t as f64 * 100.0 / total as f64,
+            name.1,
+            pc - name.0
+        );
     }
 }
