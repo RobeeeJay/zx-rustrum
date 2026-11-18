@@ -519,3 +519,133 @@ fn a_loader_that_comes_in_past_the_push_of_sa_ld_ret_is_answered_too() {
         "interrupts left off, as the ROM would leave them from here"
     );
 }
+
+/// A one-line BASIC program, `10 BORDER 2`, run from line 10 when it loads:
+/// a tape the ROM loads whose arrival shows in the border.
+fn border_two_tape() -> Tape {
+    let program = [
+        0x00, 0x0A, 0x09, 0x00, // line 10, nine bytes
+        0xE7, b'2', 0x0E, 0x00, 0x00, 0x02, 0x00, 0x00, 0x0D, // BORDER 2
+    ];
+    let mut header = vec![0u8];
+    header.extend_from_slice(b"border two");
+    for word in [program.len() as u16, 10, program.len() as u16] {
+        header.extend_from_slice(&word.to_le_bytes());
+    }
+    Tape::from_blocks(
+        "test".into(),
+        vec![block(0x00, &header), block(0xFF, &program)],
+    )
+}
+
+fn type_load(spec: &mut Spectrum, mut run: impl FnMut(&mut Spectrum)) {
+    for keys in [
+        &[(6usize, 3u8)][..],
+        &[(7, 1), (5, 0)][..],
+        &[(7, 1), (5, 0)][..],
+        &[(6, 0)][..],
+    ] {
+        for (row, bit) in keys {
+            spec.bus.keys[*row] &= !(1 << bit);
+        }
+        run(spec);
+        for (row, bit) in keys {
+            spec.bus.keys[*row] |= 1 << bit;
+        }
+        run(spec);
+    }
+}
+
+// Play is often pressed before LOAD "" is typed, or at the 128K's menu before
+// the Tape Loader is chosen. With Fastload on, a playing deck used to run the
+// machine flat out whether anything was listening or not, so a second at the
+// desk was minutes of tape: the header went by unheard and the ROM sat
+// reading pulses for it at the ordinary speed, which is what "it doesn't
+// fastload" looked like. Until something listens the deck now plays in real
+// time, as it would on the machine, and the hurry starts when the ROM asks.
+#[test]
+fn a_tape_set_playing_before_load_is_typed_still_fastloads() {
+    use zx_rustrum::ui::{App, Hurry, Roms};
+    let Ok(rom) = std::fs::read("roms/48.rom") else {
+        eprintln!("need roms/48.rom; skipping");
+        return;
+    };
+    let mut spec = Spectrum::new();
+    spec.load_rom(&rom);
+    spec.reset();
+    let roms = Roms {
+        rom48: Some(rom),
+        ..Default::default()
+    };
+    let mut app = App::with_roms(spec, String::new(), roms, None);
+    app.show_tape = false;
+    app.set_hurry(Hurry::Fastload);
+    for _ in 0..150 {
+        app.advance(1.0 / 50.0);
+    }
+    app.set_tape(Some(border_two_tape()));
+    let now = app.spec.bus.total_t();
+    app.spec.bus.tape.as_mut().unwrap().play(now);
+    // A second at the desk with BASIC waiting for a key.
+    for _ in 0..50 {
+        app.advance(1.0 / 50.0);
+    }
+    let block = app.spec.bus.tape.as_ref().unwrap().block;
+    assert_eq!(
+        block, 0,
+        "a second with nothing listening ran the deck on to block {block}"
+    );
+    type_load(&mut app.spec, |spec| {
+        for _ in 0..4 {
+            spec.run(FRAME_T);
+        }
+    });
+    for _ in 0..50 {
+        app.advance(1.0 / 50.0);
+    }
+    assert_eq!(
+        app.spec.bus.border,
+        2,
+        "the program should have loaded and run within a second of LOAD \"\"; \
+         the deck is at block {} and PC at ${:04X}",
+        app.spec.bus.tape.as_ref().unwrap().block,
+        app.spec.cpu.pc
+    );
+}
+
+// What the hurry waits for: a menu or BASIC waiting for a key reads port $FE
+// a few times a frame, and a loader over a thousand. The ROM's loader being
+// called says so at once; a stopped deck forgets, so the next tape waits to be
+// listened to as well.
+#[test]
+fn the_machine_knows_when_the_tape_is_being_listened_to() {
+    let Ok(rom) = std::fs::read("roms/48.rom") else {
+        eprintln!("need roms/48.rom; skipping");
+        return;
+    };
+    let mut spec = Spectrum::new();
+    spec.load_rom(&rom);
+    spec.reset();
+    for _ in 0..150 {
+        spec.run(FRAME_T);
+    }
+    spec.bus.tape = Some(border_two_tape());
+    let now = spec.bus.total_t();
+    spec.bus.tape.as_mut().unwrap().play(now);
+    for _ in 0..50 {
+        spec.run(FRAME_T);
+    }
+    assert!(
+        !spec.bus.tape_heard,
+        "BASIC waiting for a key is not listening"
+    );
+    type_load(&mut spec, |spec| {
+        for _ in 0..4 {
+            spec.run(FRAME_T);
+        }
+    });
+    assert!(spec.bus.tape_heard, "LOAD \"\" is listening");
+    spec.bus.tape.as_mut().unwrap().stop();
+    spec.run(FRAME_T);
+    assert!(!spec.bus.tape_heard, "a stopped deck has nobody listening");
+}

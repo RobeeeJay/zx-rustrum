@@ -754,6 +754,39 @@ whole slice of work rather than whatever the speed setting asked for, and the
 hurry lasts as long as the deck is running rather than as long as something is
 being loaded. Out Run Europa: 1,341 host frames to 82.
 
+## Nothing hurries until something is listening
+
+The hurry used to begin the moment Play was pressed, whether anything was
+reading the tape or not. Press Play at the 128K's menu, or before typing
+`LOAD ""`, and the machine was run flat out at the menu: a second at the desk
+was minutes of tape, the header went by with nobody listening, and when the
+Tape Loader was chosen it sat in LD-EDGE reading pulses at the ordinary speed
+for a header that had already gone. Fastload had nothing to hand it, so it
+looked as if Fastload did not work. On a 128K, with the deck started 120
+frames before ENTER the game came up nine frames later; started 300 frames
+before, it never did. The original Trap Door tape did exactly the same, so it
+was the emulator and not the tape.
+
+Max speed and Fastload now wait for `SpectrumBus::tape_heard`, which says
+something has listened since the deck was started. Two things set it: the
+ROM's LD-BYTES being called with the ROM that owns it paged in, and port $FE
+being read at least 200 times in a frame. The second is how a loader of the
+game's own is noticed. Measured, the ROM's loader reads the port 1,100 to
+1,150 times a frame on the 48K, 128K and +3, and their menus and BASIC 8 to
+16 times, so 200 is nowhere near either. A loader's reads drop to nothing in
+the pauses between blocks, but once heard it stays heard until the deck stops,
+so the pauses don't matter. Stopping the deck clears it.
+
+Until then the deck plays at the speed it would on the machine, so pressing
+Play a few seconds early costs what it would cost on a real Spectrum, which
+is nothing. `tests/flashload.rs` presses Play, waits a second at BASIC, types
+`LOAD ""` and expects the program running within a second. With the hurry
+beginning at Play again, the deck had already reached block 2 by the time
+`LOAD ""` was typed.
+
+The ZX81 is left as it was. Its `LOAD ""` has to be typed before Play anyway,
+and its loader has not been measured.
+
 ## Stopping the deck where the tape does not
 
 A tape stops where its author put a stop block, which is where the loader they

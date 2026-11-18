@@ -354,12 +354,10 @@ fn the_last_pause_is_hurried_through_as_well() {
         app.running = true;
         app.spec.bus.tape_boost = true;
         app.spec.bus.tape_flash = fastload;
-        for _ in 0..60 {
-            app.advance(1.0 / 60.0);
-        }
-        app.spec.bus.tape = Some(tape.clone());
-        let now = app.spec.bus.total_t();
-        app.spec.bus.tape.as_mut().unwrap().play(now);
+        // LOAD "" first, so that something is listening: the ROM looks for a
+        // header, steps over the block, and goes on listening to the silence.
+        // A tape that nothing reads is not hurried at all.
+        start_loading(&mut app.spec, tape.clone());
         let mut host = 0;
         while host < 60 * 60 {
             app.advance(1.0 / 60.0);

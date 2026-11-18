@@ -3339,8 +3339,13 @@ impl App {
             return;
         }
         // Loading a real tape takes minutes; run as fast as the emulator will
-        // go while it moves.
-        let boost = if self.tape_boost() && self.tape_is_loading() {
+        // go while it moves — once something is listening to it. Until then
+        // the deck plays at the speed it would on a real machine: a tape set
+        // playing at the 128K's menu used to be run past its first header in a
+        // fraction of a second, and the Tape Loader then sat reading pulses
+        // for a header that had gone by.
+        let heard = self.spec.bus.tape_heard;
+        let boost = if self.tape_boost() && self.tape_is_loading() && heard {
             MAX_SPEED
         } else {
             1.0
@@ -3378,7 +3383,7 @@ impl App {
         // sounds and looks as it should; Fastload is a promise to get
         // it over with, and Out Run Europa ends with twenty-two seconds of
         // silence that nothing is waiting for.
-        let flat_out = self.spec.bus.tape_flash && self.tape_ref().is_some_and(|tape| tape.playing);
+        let flat_out = self.spec.bus.tape_flash && heard && self.tape_is_playing();
         // In a hurry the budget is a whole slice of work rather than whatever
         // the speed setting asked for: at the end of a tape the boost above is
         // off — Max speed comes back to normal for the last pause — and the

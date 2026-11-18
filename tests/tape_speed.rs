@@ -46,6 +46,10 @@ fn hurrying_the_tape_runs_at_the_emulators_top_speed() {
     if let Some(tape) = app.tape_mut() {
         tape.playing = true;
     }
+    // This machine has no ROM to listen to the tape, and the hurry waits for
+    // something to (tests/flashload.rs has why). What is measured here is
+    // how fast it goes once it does.
+    app.spec.bus.tape_heard = true;
     assert!(app.tape_is_loading(), "the tape should be loading");
 
     // A host frame at a time, which is how the emulator is really driven: the

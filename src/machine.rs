@@ -157,6 +157,11 @@ pub enum Slot {
     Ram(usize),
 }
 
+/// Reads of port $FE in a frame that mean a loader is listening to the tape.
+/// Measured: the ROM's loader reads it 1,100-1,150 times a frame on the 48K,
+/// 128K and +3; their menus and BASIC 8-16 times.
+const LISTENING_READS: u32 = 200;
+
 #[derive(Clone)]
 pub struct SpectrumBus {
     pub model: Model,
@@ -311,6 +316,17 @@ pub struct SpectrumBus {
     /// Hand whole blocks to the ROM's loader instead of playing them, so a
     /// tape loads in the time it takes to copy it. See [`crate::flashload`].
     pub tape_flash: bool,
+    /// How many times port $FE has been read this frame. A loader listening
+    /// to the tape reads it over a thousand times a frame, and a menu or BASIC
+    /// waiting for a key sixteen at most: that difference is what tells the
+    /// hurry to begin.
+    ear_reads: u32,
+    /// Whether anything has listened to the tape since the deck last
+    /// stopped: the ROM's LD-BYTES called, or `ear_reads` climbing as only a
+    /// loader's does. Max speed and Fastload wait for it, or a deck started at a menu
+    /// is run past its first header before anything has asked for it.
+    pub tape_heard: bool,
+    tape_was_playing: bool,
 
     /// Scratch space for tape edges on their way to the mixer.
     tape_edge_scratch: Vec<(u64, bool)>,
@@ -407,6 +423,9 @@ impl SpectrumBus {
             issue2: true,
             tape_boost: true,
             tape_flash: false,
+            ear_reads: 0,
+            tape_heard: false,
+            tape_was_playing: false,
             tape_edge_scratch: Vec::new(),
             slow: SlowDraw::default(),
             screen_writes: 0,
@@ -1345,6 +1364,16 @@ impl SpectrumBus {
             self.snow_marks = 0;
         }
         self.frame += 1;
+        // Stopping the deck is what forgets the listener, not being stopped:
+        // `LOAD ""` typed before Play is pressed is listening already.
+        let playing = self.tape_playing();
+        if playing {
+            self.tape_heard |= self.ear_reads >= LISTENING_READS;
+        } else if self.tape_was_playing {
+            self.tape_heard = false;
+        }
+        self.tape_was_playing = playing;
+        self.ear_reads = 0;
         // A block the machine has finished saving goes onto the tape in the
         // deck, once MIC has been quiet long enough for it to be over. It is
         // done after the frame count has moved on: before it, `tstates` has
@@ -1543,6 +1572,9 @@ impl Bus for SpectrumBus {
     }
 
     fn io_read(&mut self, port: u16) -> u8 {
+        if port & 1 == 0 {
+            self.ear_reads = self.ear_reads.saturating_add(1);
+        }
         let byte = self.io_read_uncaptured(port);
         if let Some(capture) = &mut self.capture {
             // Every byte an IN gave back, in order: that is what playing the
@@ -2198,12 +2230,20 @@ impl Spectrum {
         // its first address, so the routine never runs at all. One comparison
         // when the switch is off, and it is only on while somebody is loading
         // a tape in a hurry.
-        if self.bus.tape_flash
-            && (self.cpu.pc == crate::flashload::LD_BYTES
-                || self.cpu.pc == crate::flashload::LD_BYTES_BODY)
-            && crate::flashload::load_block(self) != crate::flashload::Loaded::NotOurs
+        if (self.cpu.pc == crate::flashload::LD_BYTES
+            || self.cpu.pc == crate::flashload::LD_BYTES_BODY)
+            && self.bus.tape.is_some()
         {
-            return;
+            // The ROM being asked to load is the surest sign anything is
+            // listening, even before Play is pressed: after its first edge
+            // LD-BYTES waits a second without reading the port at all, so
+            // the reads alone would leave that second unhurried.
+            self.bus.tape_heard |= crate::flashload::rom_loader_is_here(self);
+            if self.bus.tape_flash
+                && crate::flashload::load_block(self) != crate::flashload::Loaded::NotOurs
+            {
+                return;
+            }
         }
         self.check_interrupt();
 

@@ -288,7 +288,7 @@ pub fn load_block(spec: &mut Spectrum) -> Loaded {
 }
 
 /// Is the ROM that owns $0556 the one paged in?
-fn rom_loader_is_here(spec: &Spectrum) -> bool {
+pub fn rom_loader_is_here(spec: &Spectrum) -> bool {
     use crate::z80::Bus;
     LD_BYTES_SIGNATURE
         .iter()
