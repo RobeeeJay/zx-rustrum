@@ -15,8 +15,9 @@ const FAST_BIN: &str = "assemblies/trap-door/Trap Door AY fast.bin";
 const FAST_MAP: &str = "assemblies/trap-door/out/Trap Door AY fast.map";
 const PACED_BIN: &str = "assemblies/trap-door/Trap Door paced.bin";
 const PACED_MAP: &str = "assemblies/trap-door/out/Trap Door paced.map";
-/// The pace the user chose, frames a pass.
-const PACE: f64 = 7.0;
+/// The pace the user chose, frames a pass: 7 at first, 6 once the unpaced
+/// build's median pass came down to 6.0 frames.
+const PACE: f64 = 6.0;
 /// Stage 4's steps alone, for measuring each.
 const FAST_STEPS: [(&str, &str); 7] = [
     (
@@ -1014,16 +1015,16 @@ fn pass_frames(
     out
 }
 
-// The point of pacing: a pass begins on the 7th interrupt after the last one
-// began, or at once if that one took longer, so the game is no faster than 7
-// frames a pass however quick the code. A pass after a slow one began part way
-// through a frame, and its 7th interrupt comes up to a frame sooner, so at 1x
-// a pass is held to more than 6 frames. Under the CPU turbo, at four times the
-// speed, every pass waits and takes exactly 7, where the stage 4 build ran
+// The point of pacing: a pass begins on the PACEth interrupt after the last
+// one began, or at once if that one took longer, so the game is no faster than
+// PACE frames a pass however quick the code. A pass after a slow one began part
+// way through a frame, and its last interrupt comes up to a frame sooner, so at
+// 1x a pass is held to more than PACE - 1 frames. Under the CPU turbo, at four
+// times the speed, every pass waits and takes exactly PACE, where the stage 4 build ran
 // away at several passes a frame. A frame is counted in the machine's own
 // T-states, which the turbo leaves alone.
 #[test]
-fn the_paced_build_holds_seven_frames_a_pass() {
+fn the_paced_build_holds_its_pace_of_frames_a_pass() {
     if !have(&[
         STAGE1_BIN,
         STAGE1_MAP,
@@ -1058,7 +1059,7 @@ fn the_paced_build_holds_seven_frames_a_pass() {
         let unpaced = pass_frames(&original, &stage1, &fast, 60, 4);
         let mean = unpaced.iter().sum::<f64>() / unpaced.len() as f64;
         eprintln!(
-            "{state}: paced, quickest {quickest:.2} frames at 1x, 7 at 4x; the stage 4 build at 4x \
+            "{state}: paced, quickest {quickest:.2} frames at 1x, {PACE} at 4x; the stage 4 build at 4x \
              a mean {mean:.2}"
         );
         assert!(
