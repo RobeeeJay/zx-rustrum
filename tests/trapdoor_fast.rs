@@ -529,6 +529,61 @@ fn effect_sound(original: &Spectrum, stage1: &Build, build: &Build, n: u8) -> Ve
     p
 }
 
+// An effect is started from the game, between interrupts, and the interrupt
+// counts the paced build's frames. Starting one works out half a frame of its
+// steps, and that used to be done with interrupts off: an interrupt that came
+// meanwhile was lost, and a pass of the paced build took seven frames instead
+// of six. Each effect is started at times from 40 to 20,000 T-states before a
+// frame ends, and the interrupt at the top of the next frame must be taken.
+#[test]
+fn starting_an_effect_loses_no_interrupt() {
+    if !have(&[
+        STAGE1_BIN,
+        STAGE1_MAP,
+        AY_FREE_BIN,
+        AY_FREE_MAP,
+        "roms/48.rom",
+        "roms/128.rom",
+        STATES[0],
+    ]) {
+        return;
+    }
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let free = Build::load(AY_FREE_BIN, AY_FREE_MAP);
+    let original = original_at_pass(STATES[0], &stage1);
+    let handler = free.at("ay_interrupt");
+    let mut lost = Vec::new();
+    for (n, before) in (1..=20u8).flat_map(|n| [40u32, 200, 1_000, 5_000, 20_000].map(|b| (n, b))) {
+        let mut spec = carried(&original, &stage1, &free);
+        spec.bus.poke(PARK, 0x18);
+        spec.bus.poke(PARK + 1, 0xFE);
+        spec.cpu.pc = PARK;
+        spec.bus.poke(EFFECT, n);
+        let frame_t = spec.bus.model.frame_t();
+        spec.bus.tstates = frame_t - before;
+        let next = spec.bus.frame + 1;
+        // play_effect called with PARK to come back to, and watched from its
+        // first instruction: the interrupt comes while it is running.
+        spec.cpu.sp = spec.cpu.sp.wrapping_sub(2);
+        spec.bus.poke(spec.cpu.sp, PARK as u8);
+        spec.bus
+            .poke(spec.cpu.sp.wrapping_add(1), (PARK >> 8) as u8);
+        spec.cpu.pc = free.at("play_effect");
+        let mut taken = false;
+        while spec.bus.frame <= next {
+            taken |= spec.cpu.pc == handler && spec.bus.frame == next;
+            spec.step_instruction();
+        }
+        if !taken {
+            lost.push((n, before));
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "starting these effects this many T-states before a frame's end lost its interrupt: {lost:?}"
+    );
+}
+
 // The effects are played by the interrupt now, from the beeper build's own
 // table: each step's pulse lengths turned into the T-states the step took,
 // and at each interrupt the AY given a tone of the period of the step
