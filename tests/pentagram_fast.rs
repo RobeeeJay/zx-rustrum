@@ -644,8 +644,24 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (SMALL1, SMALL1_MAP),
         (SMALL2, SMALL2_MAP),
         (SMALL, SMALL_MAP),
+        (FAST_COPY, FAST_COPY_MAP),
+        (FAST_TOTAL, FAST_TOTAL_MAP),
+        (FAST_MARK, FAST_MARK_MAP),
+        (FAST_BOTH, FAST_BOTH_MAP),
+        (FAST, FAST_MAP),
     ]
 }
+
+const FAST_COPY: &str = "assemblies/pentagram/out/fast_copy_rect fixed.szx";
+const FAST_COPY_MAP: &str = "assemblies/pentagram/out/fast_copy_rect fixed.map";
+const FAST_TOTAL: &str = "assemblies/pentagram/out/fast_running_total fixed.szx";
+const FAST_TOTAL_MAP: &str = "assemblies/pentagram/out/fast_running_total fixed.map";
+const FAST_MARK: &str = "assemblies/pentagram/out/fast_mark_scan fixed.szx";
+const FAST_MARK_MAP: &str = "assemblies/pentagram/out/fast_mark_scan fixed.map";
+const FAST_BOTH: &str = "assemblies/pentagram/out/fast_running_total,mark_scan fixed.szx";
+const FAST_BOTH_MAP: &str = "assemblies/pentagram/out/fast_running_total,mark_scan fixed.map";
+const FAST: &str = "assemblies/pentagram/out/fast fixed.szx";
+const FAST_MAP: &str = "assemblies/pentagram/out/fast fixed.map";
 
 const SMALL1: &str = "assemblies/pentagram/out/small1 fixed.szx";
 const SMALL1_MAP: &str = "assemblies/pentagram/out/small1 fixed.map";
@@ -896,4 +912,58 @@ fn the_stack_stays_in_its_room() {
         "the stack reached ${deepest:04X}, {} bytes from the sprite below it",
         deepest - floor
     );
+}
+
+/// Interrupts taken and frames gone by, walking 1,000 frames from the first
+/// pass compared.
+fn interrupts_walking(snap: &str, map: &str) -> (u64, u64) {
+    let mut spec = at_first_pass(snap, map);
+    let ticks_at = address(map, "ay_ticks");
+    let ticks =
+        |s: &Spectrum| u16::from_le_bytes([s.bus.peek_raw(ticks_at), s.bus.peek_raw(ticks_at + 1)]);
+    let (frame, tick) = (spec.bus.frame, ticks(&spec));
+    let t = spec.bus.model.frame_t();
+    for f in 0..1_000usize {
+        let (row, bit) = WALK[f / 50 % WALK.len()];
+        for (r, b) in WALK {
+            key(&mut spec, r, b, (r, b) == (row, bit));
+        }
+        spec.run(t);
+    }
+    (
+        u64::from(ticks(&spec).wrapping_sub(tick)),
+        spec.bus.frame - frame,
+    )
+}
+
+// Stage 4 takes interrupts inside sprites: the handler switches to a stack of
+// its own and puts back the two bytes the last POP read, where its return
+// address was pushed. The AY build lost a fifth of its interrupts while the
+// sprite drawer had them off; now only the first row of each sprite is
+// closed to them, and nearly every frame has its interrupt. The game has to
+// be the same (every_build_plays_the_same_game_in_busy_rooms and this
+// walk), so the sprites' bytes come back whole.
+#[test]
+fn interrupts_are_taken_inside_sprites() {
+    if !have(&[
+        AY_FREE,
+        AY_FREE_MAP,
+        FAST,
+        FAST_MAP,
+        STAGE1,
+        STAGE1_MAP,
+        "roms/128.rom",
+    ]) {
+        return;
+    }
+    let (before, frames_before) = interrupts_walking(AY_FREE, AY_FREE_MAP);
+    let (after, frames) = interrupts_walking(FAST, FAST_MAP);
+    eprintln!("{before} of {frames_before} before, {after} of {frames} now");
+    assert!(
+        after * 100 >= frames * 97,
+        "{after} interrupts taken in {frames} frames"
+    );
+    let stage1 = play_by_pass(STAGE1, STAGE1_MAP, 300);
+    let fast = play_by_pass(FAST, FAST_MAP, 300);
+    assert_eq!(first_difference(&stage1, &fast), None, "walking");
 }
