@@ -649,8 +649,12 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (FAST_MARK, FAST_MARK_MAP),
         (FAST_BOTH, FAST_BOTH_MAP),
         (FAST, FAST_MAP),
+        (DRAWING1, DRAWING1_MAP),
     ]
 }
+
+const DRAWING1: &str = "assemblies/pentagram/out/drawing1 fixed.szx";
+const DRAWING1_MAP: &str = "assemblies/pentagram/out/drawing1 fixed.map";
 
 const FAST_COPY: &str = "assemblies/pentagram/out/fast_copy_rect fixed.szx";
 const FAST_COPY_MAP: &str = "assemblies/pentagram/out/fast_copy_rect fixed.map";
