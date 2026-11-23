@@ -705,8 +705,12 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (DRAWING2, DRAWING2_MAP),
         (DRAWING3, DRAWING3_MAP),
         (MEMORY1, MEMORY1_MAP),
+        (MEMORY2, MEMORY2_MAP),
     ]
 }
+
+const MEMORY2: &str = "assemblies/pentagram/out/memory2 fixed.szx";
+const MEMORY2_MAP: &str = "assemblies/pentagram/out/memory2 fixed.map";
 
 const MEMORY1: &str = "assemblies/pentagram/out/memory1 fixed.szx";
 const MEMORY1_MAP: &str = "assemblies/pentagram/out/memory1 fixed.map";
@@ -1202,4 +1206,57 @@ fn every_build_draws_the_menu_the_same() {
             );
         }
     }
+}
+
+// Mirroring is now a choice of bank (memory.py 2) and turning upside down is
+// still done in place, in whichever copy is in, each copy keeping its own
+// bit 7. The busy rooms never turn a sprite upside down, and the recording
+// does. So every type is drawn in turn every way round (flags $40, $80, $C0,
+// $00, $C0, $40), one machine for the whole run so that each sprite's state
+// carries from draw to draw as in the game, and the buffer compared with
+// stage 1's after every draw.
+#[test]
+fn every_sprite_draws_the_same_every_way_round() {
+    if !have(&[STAGE1, STAGE1_MAP, MEMORY2, MEMORY2_MAP, "roms/128.rom"]) {
+        return;
+    }
+    let mut runs = [
+        (at_first_pass(STAGE1, STAGE1_MAP), STAGE1_MAP),
+        (at_first_pass(MEMORY2, MEMORY2_MAP), MEMORY2_MAP),
+    ];
+    let mut drawn = 0;
+    for kind in 0..172u8 {
+        for flags in [0x40u8, 0x80, 0xC0, 0x00, 0xC0, 0x40] {
+            let buffers: Vec<Vec<u8>> = runs
+                .iter_mut()
+                .map(|(spec, map)| {
+                    let buffer = address(map, "title_picture");
+                    for i in 0..0x1800 {
+                        spec.bus.poke(buffer + i, 0);
+                    }
+                    let ix = address(map, "room_records_start");
+                    spec.bus.poke(ix, kind);
+                    spec.bus.poke(ix + 7, flags);
+                    spec.bus.poke(ix + 0x1A, 0x43);
+                    spec.bus.poke(ix + 0x1B, 0x40);
+                    spec.cpu.ix = ix;
+                    call(spec, address(map, "draw_sprite"));
+                    (buffer..buffer + 0x1800)
+                        .map(|a| spec.bus.peek_raw(a))
+                        .collect()
+                })
+                .collect();
+            if let Some(i) = buffers[0].iter().zip(&buffers[1]).position(|(a, b)| a != b) {
+                panic!(
+                    "type ${kind:02X} with flags ${flags:02X}: buffer byte {i} is ${:02X} and ${:02X}",
+                    buffers[0][i], buffers[1][i]
+                );
+            }
+            drawn += usize::from(buffers[0].iter().any(|b| *b != 0));
+        }
+    }
+    assert!(
+        drawn > 500,
+        "only {drawn} of 1,032 draws put anything in the buffer"
+    );
 }
