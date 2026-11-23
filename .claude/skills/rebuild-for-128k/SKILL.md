@@ -21,7 +21,10 @@ recording.
 Alien 8 went through every stage here; [references/alien-8.md](references/alien-8.md)
 has its numbers, its scripts and what each stage was worth, as a worked example and a
 check on what to expect. Knight Lore, the same engine with no free memory, is the
-second: [references/knight-lore.md](references/knight-lore.md). Its scripts are in `assemblies/alien-8/` (gitignored, since
+second: [references/knight-lore.md](references/knight-lore.md). Trap Door, a
+different engine (a picture language drawn in character cells, no pacing, no
+`LD A,R`), is the third: [references/trap-door.md](references/trap-door.md) has
+what carried over and what did not, and the sound lessons. The Filmation scripts are in `assemblies/alien-8/` (gitignored, since
 they carry the game's code) and work by swapping exact passages of its
 disassembly, so **they are a pattern to copy for each game, not a tool to run on
 another one**. A game with the same engine (Knight Lore shares about two thirds
@@ -139,6 +142,20 @@ screens.
 buffers found by their high byte can't move with a label, and need their pages
 written in as `name/256` when they do.
 
+**And for constants that look like addresses.** Every operand `relocate.py`
+makes a label must be read. Trap Door's `LD BC,$FEFE` (the keyboard's port) and
+`LD DE,$FFF2` (-14) landed in its sound data and moved with it. The moved
+variant can't catch one in code it doesn't move, so the keyboard read the wrong
+port two stages later. In a game whose data is a language of its own (picture
+programs, scripts), seed `reach.py`'s flood only from words that name an
+instruction or sit in a jump table, or it decodes the data as code.
+
+**The recording's first frame is not the export** when the recording starts in
+a menu that has already written to memory. Find those bytes and carry the
+recording's values for them, moved with the code, into every snapshot. The
+snapshot maker must move every return address on the stack, **the word at SP
+included**, unless you have read that the game keeps something else there.
+
 **Prove it can move** with a test variant that moves every byte of code by an
 odd amount (16, not 256, so page-addressed tables show too) and plays the
 recording. Two limits, both found on Knight Lore:
@@ -201,6 +218,30 @@ not 4,096. A sprite drawer that reads with POP and SP inside the sprite must not
 take an interrupt there unless the handler is written for it (stage 4). The
 game runs faster while sound plays, since the sound's time is now the game's.
 
+**More traps, from Trap Door** ([references/trap-door.md](references/trap-door.md)):
+
+- **Effects in a row that paced the game.** On the beeper an effect stops the
+  game, so a loop that plays one effect after another is timed by them: a
+  rumble before every message, a bonus counted a point at a time. Freed from
+  the beeper, each effect cuts off the one before it. Find every call of the
+  effect routine inside a loop, and make those wait for the effect to end.
+- **An effect shorter than about half a frame barely sounds** when the handler
+  works a frame at a time, and a wait that ends at an interrupt snaps to the
+  frame. Where the timing matters, time the wait in T-states.
+- **Don't start a sound with interrupts off.** An interrupt that falls in that
+  window is lost, and a paced build loses a frame for it. Use a "being started"
+  state that the handler leaves alone.
+- **Measure noise; don't assume it.** A beeper effect that reads ROM bytes may
+  be a rattle at 200Hz-2kHz, not a hiss, and the AY's noise is never slower
+  than about 3.6kHz. A drum that toggles from ROM bits through a pattern byte
+  is darker the sparser the pattern. Compare the energy by octave and the
+  centroid in both builds, with a plain-tone effect as the control.
+- **A foreground sound that times itself must not sit in contended memory.**
+  Better, move it to the interrupt: a drum roll that held the tune up by half
+  a note now lets the tune go on over its end.
+- **Helpers clobber registers.** An AY write that leaves its port in BC wrecks
+  a caller counting in B or C. Write down what each helper keeps.
+
 ### 4. Cheaper drawing, measured
 
 `fast.py`: profile, then make the hottest routines cheaper without changing what
@@ -213,6 +254,14 @@ return address the CPU pushed into the sprite, writes back DE (the two bytes the
 last POP read, which nothing touches between POPs) and returns through a jump it
 writes itself. Before a sprite's first POP, DE holds something else, so
 interrupts come back on at the end of its first row.
+
+**Put new code above $8000.** Free memory below it (the BASIC area, the
+printer buffer) is contended: Trap Door's first fast routines there lost 5.3%
+of all the time to the one page they were in. Measure contention by page
+(`SpectrumBus::stalls`) after every stage that adds code. For an interpreter,
+profile by instruction as well as by routine: Trap Door's had no hot spot, only
+forty instructions near 1% each, most of them reads through IX, and moving it
+onto HL bought 7%.
 
 **Profile this game before carrying another game's changes over.** On Knight
 Lore, the same engine, Alien 8's copy, marking and interrupt changes went in
@@ -229,7 +278,10 @@ their internal labels, and they share addresses with fixed code.
 ### 5. Paced
 
 `fast.py --paced`: the busy-wait that was the game's only pacing becomes a wait
-in HALT until `PACE_FRAMES` frames have gone by, counted by the interrupt. The
+in HALT until `PACE_FRAMES` frames have gone by, counted by the interrupt. A
+game with no pacing at all (Trap Door ran with interrupts off, as fast as the
+processor) gets the same wait at the end of its pass, and counts its passes
+from the game, not from the handler's `RETI` coming back to the loop's top. The
 original's quickest pass was 5.2 frames; Alien 8 used 5, then 4 once the banked
 build's busy rooms were being held as well. The user decides the number; offer
 `--pace=N` to try one. This is the build for the emulator's CPU turbo.
@@ -315,6 +367,16 @@ start or end of a game. Then `banked.py`, a step at a time, each behind
   attack and a release instead of the envelope. Check the volumes a frame at a
   time through the AY's registers, and say they haven't been listened to.
 
+**The banks can hold an algorithm, not only code.** Where there is nothing to
+shift, mirror or page out, look for work a pass repeats with the same result.
+Trap Door keeps each object's last pure drawing in bank 6 and replays it when
+nothing the drawing read has changed: 20% more passes standing still. Measure
+the ceiling first (how many objects draw what they drew before), and prove it
+exact over the recording's states before building it (no run under the same
+key may draw differently). Code that runs while the bank is in at $C000 must be
+in fixed memory, and the bank needs its own copy of the IM 2 table and of
+anything the interrupt handler reads above $C000.
+
 **Memory runs out.** Keep a running account of what is free where. A step that
 makes code longer than the old layout has room for can still be made: apply it
 in the layout step, before measuring, and measure with the anchor it would
@@ -392,6 +454,12 @@ $0556 with ROM 1 paged.
   target: make the swap use JP, or put the new code where nothing jumps across.
 - **A register the next routine needs**, clobbered by code dropped in front of
   it (the shifted sprite loop keeps its table's page in H).
+- **A stage's conclusion taken as final.** Trap Door's stage 6 was first
+  written up as "nothing for the banks to buy", from moving code and data
+  alone. The replay cache later bought 20% from the same banks.
+- **The build script of a later stage matching text the earlier one now
+  repeats** (`paced.py` found the interrupt handler by `LD A,(fx_active)`,
+  which a new wait loop also has). Match two lines, or a label.
 - **CI's clippy is newer than the local one**; `needless_range_loop` and the like
   appear only there. A map written in text mode on Windows ends lines with
   `\r\n`.
