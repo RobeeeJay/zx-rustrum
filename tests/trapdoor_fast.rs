@@ -2089,50 +2089,6 @@ fn the_noisy_effects_and_the_drums_sound_where_the_beeper_builds_did() {
     );
 }
 
-#[test]
-#[ignore]
-fn probe_note_lengths() {
-    for (snap, bin, mapf) in [
-        (STAGE1_START, STAGE1_BIN, STAGE1_MAP),
-        (AY_FREE_START, AY_FREE_BIN, AY_FREE_MAP),
-    ] {
-        let b = Build::load(bin, mapf);
-        let mut spec = at_the_menu(snap);
-        let (tune, burst, roll, two, rest) = (
-            b.at("play_tune"),
-            b.at("noise_burst"),
-            b.at("drum_roll"),
-            b.at("tune_two_voices"),
-            b.at("tune_rest"),
-        );
-        let t0 = spec.bus.total_t();
-        let mut last = 0u64;
-        let mut kind = String::new();
-        let mut out = Vec::new();
-        while spec.bus.total_t() < t0 + 1500 * 70_000 {
-            let pc = spec.cpu.pc;
-            let t = spec.bus.total_t() - t0;
-            if pc == tune {
-                if !kind.is_empty() {
-                    out.push(format!("{kind}{}", (t - last) / 1000));
-                }
-                last = t;
-                kind.clear();
-            } else if pc == burst && !kind.contains('b') {
-                kind.push_str(&format!("b{:02X}:", spec.cpu.d));
-            } else if pc == roll {
-                kind.push_str(&format!("R{:02X}:", spec.cpu.b));
-            } else if pc == two && kind.is_empty() {
-                kind.push_str("n:");
-            } else if pc == rest && kind.is_empty() {
-                kind.push_str("r:");
-            }
-            spec.step_instruction();
-        }
-        eprintln!("{snap}\n{}", out.join(" "));
-    }
-}
-
 // The drum roll's note lasts as long as any other note, so the tune keeps its
 // beat. Played in the foreground it did not: 725,000 T-states against a note's
 // 591,000 on the beeper, and 920,000 on the AY, where the copy of the ROM's
@@ -2264,4 +2220,107 @@ fn a_drum_beat_dies_away_like_a_snare() {
             show_shares(&shares)
         );
     }
+}
+
+/// How long `samples` sounds: from the first 20ms louder than 0.01 RMS to the
+/// last, in seconds.
+fn sounding_for(samples: &[f32]) -> f64 {
+    let hop = (RATE / 50.0) as usize;
+    let loud: Vec<usize> = (0..samples.len() / hop)
+        .filter(|&i| {
+            let w = &samples[i * hop..(i + 1) * hop];
+            (w.iter().map(|s| s * s).sum::<f32>() / hop as f32).sqrt() >= 0.01
+        })
+        .collect();
+    match (loud.first(), loud.last()) {
+        (Some(a), Some(b)) => (b + 1 - a) as f64 / 50.0,
+        _ => 0.0,
+    }
+}
+
+// Where the game played effects one after another and let their length pace
+// it, the AY build must wait for each, or all but the last are cut off as
+// the next starts. Every message in big letters begins with ten rumbles of
+// effect 10, each of a random length (print_text_rumble); a task's bonus is
+// counted into the score a point at a time, effect 1 for each
+// (count_bonus_point). The beeper build waited for both because its effects
+// stopped the game; the AY's do not, so the rumble was one effect long and
+// the bonus counted in an instant: 0.18s each, against 0.92s and 0.66s.
+// play_effect_wait now waits for the effect to end. The rumble must last as
+// long as the beeper build's, to 10%, and does (0.94s). The bonus comes to
+// 0.46s, and is held only to 60% until that is mended: effect 1 lasts about
+// 30ms, and the AY ends an effect at an interrupt, half a frame early by
+// design (fx_start), so each point's wait snaps to the next interrupt,
+// about 20ms after the last.
+#[test]
+fn effects_played_in_a_row_wait_for_each_other() {
+    if !have(&[
+        STATES[0],
+        STAGE1_BIN,
+        STAGE1_MAP,
+        AY_FREE_BIN,
+        AY_FREE_MAP,
+        "roms/48.rom",
+        "roms/128.rom",
+    ]) {
+        return;
+    }
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let free = Build::load(AY_FREE_BIN, AY_FREE_MAP);
+    let original = original_at_pass(STATES[0], &stage1);
+    let run = |build: &Build, what: &str| -> f64 {
+        let mut spec = carried(&original, &stage1, build);
+        spec.bus.audio.volume = 1.0;
+        spec.bus.audio.tap = Some(Vec::new());
+        let done: Box<dyn Fn(&Spectrum) -> bool> = if what == "rumble" {
+            // Ten rumbles, to the POP HL after the loop's DJNZ.
+            spec.cpu.b = 10;
+            spec.cpu.pc = build.at("print_text_rumble");
+            let end = build.at("print_text_rumble") + 22;
+            Box::new(move |s: &Spectrum| s.cpu.pc == end)
+        } else {
+            // Twenty points of bonus, to print_score once it is all counted.
+            let bonus = build.at("bonus");
+            spec.bus.poke(bonus, 20);
+            spec.bus.poke(bonus + 1, 0);
+            spec.cpu.pc = build.at("count_bonus_point");
+            let end = build.at("print_score");
+            Box::new(move |s: &Spectrum| {
+                s.cpu.pc == end && s.bus.peek_raw(bonus) == 0 && s.bus.peek_raw(bonus + 1) == 0
+            })
+        };
+        let mut steps = 0u64;
+        while !done(&spec) {
+            spec.step_instruction();
+            steps += 1;
+            assert!(steps < 200_000_000, "{what} never finished");
+        }
+        spec.bus.poke(PARK, 0x18);
+        spec.bus.poke(PARK + 1, 0xFE);
+        spec.cpu.pc = PARK;
+        if build.has_ay() {
+            let active = build.at("fx_active");
+            while spec.bus.peek_raw(active) != 0 {
+                frames(&mut spec, 1);
+            }
+        }
+        frames(&mut spec, 5);
+        sounding_for(spec.bus.audio.tap.as_ref().unwrap())
+    };
+    let mut wrong = Vec::new();
+    for what in ["rumble", "bonus"] {
+        let (want, got) = (run(&stage1, what), run(&free, what));
+        eprintln!("{what}: {want:.2}s on the beeper, {got:.2}s on the AY");
+        let close = if what == "rumble" {
+            (got / want - 1.0).abs() <= 0.1
+        } else {
+            got / want >= 0.6
+        };
+        if !close {
+            wrong.push(format!(
+                "{what}: {want:.2}s on the beeper, {got:.2}s on the AY"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
