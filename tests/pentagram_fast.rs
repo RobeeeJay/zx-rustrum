@@ -784,7 +784,7 @@ fn profile_the_ay_build() {
         }
     }
     let mut rows: Vec<_> = spent.into_iter().collect();
-    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1));
     let mut out = format!("{total} T-states over 300 passes\n");
     for (name, t) in rows.iter().take(45) {
         out += &format!("{:5.1}%  {name}\n", *t as f64 * 100.0 / total as f64);
@@ -795,7 +795,7 @@ fn profile_the_ay_build() {
         lost as f64 * 100.0 / total as f64
     );
     let mut pages: Vec<_> = stalls.iter().enumerate().filter(|(_, s)| **s > 0).collect();
-    pages.sort_by(|a, b| b.1.cmp(a.1));
+    pages.sort_by_key(|p| std::cmp::Reverse(*p.1));
     for (page, s) in pages.iter().take(10) {
         out += &format!(
             "  ${page:02X}xx {:.2}%\n",
