@@ -822,7 +822,8 @@ fn routine_names(map: &str) -> Vec<(u16, String)> {
     v
 }
 
-// Where a build's time goes, standing still for 100 passes in each busy room:
+// Where the latest build's time goes, standing still for 100 passes in each
+// busy room:
 // every instruction's T-states charged to the label it ran under, busiest
 // first, and the T-states lost to contention by page. Written to
 // assemblies/pentagram/out/profile.txt. Run by hand before choosing what to
@@ -830,12 +831,12 @@ fn routine_names(map: &str) -> Vec<(u16, String)> {
 // cargo test --release --test pentagram_fast profile -- --ignored --nocapture
 #[test]
 #[ignore = "a measure, not a check"]
-fn profile_the_ay_build() {
+fn profile_the_latest_build() {
     let need = busy_files();
     if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
         return;
     }
-    let (snap, map) = (AY_FREE, AY_FREE_MAP);
+    let (snap, map) = (DRAWING3, DRAWING3_MAP);
     let names = routine_names(map);
     let mut spent: std::collections::HashMap<String, u64> = Default::default();
     let mut stalls = [0u64; 256];
