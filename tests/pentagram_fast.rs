@@ -96,9 +96,10 @@ fn room_data(map: &str) -> u16 {
 /// The screen, the variables and the object records, and the object store,
 /// which is in the code area and is found by its label. Nothing the game
 /// keeps is below the stack's top at $5E00: that is the stack and the system
-/// variables, which the pause's ROM interrupt writes. `room_object_kinds`
-/// ($A73A) points into the room data, which moves to bank 3, so it is
-/// compared as how far into the data it points.
+/// variables, which the pause's ROM interrupt writes. Four words point into
+/// things that move, and are compared as offsets: `room_object_kinds` ($A73A)
+/// into the room data, and $A712, $A719 and $A71B into the list of changed
+/// objects.
 fn comparable(spec: &Spectrum, map: &str) -> Vec<u8> {
     let store = address(map, "object_store");
     let mut state: Vec<u8> = (0x4000..0x5B00u16)
@@ -109,6 +110,16 @@ fn comparable(spec: &Spectrum, map: &str) -> Vec<u8> {
     let i = 0x1B00 + usize::from(0xA73A - STATE.start);
     let word = u16::from_le_bytes([state[i], state[i + 1]]).wrapping_sub(room_data(map));
     state[i..i + 2].copy_from_slice(&word.to_le_bytes());
+    // $A712 is draw_frame's place in the list of changed objects, l_B55A,
+    // and $A719 and $A71B are the drawing order's: the list is workspace in
+    // the code area and moves when the code before it changes length, so they
+    // are compared as how far into the list they point.
+    let list = address(map, "l_B55A");
+    for at in [0xA712u16, 0xA719, 0xA71B] {
+        let i = 0x1B00 + usize::from(at - STATE.start);
+        let word = u16::from_le_bytes([state[i], state[i + 1]]).wrapping_sub(list);
+        state[i..i + 2].copy_from_slice(&word.to_le_bytes());
+    }
     state
 }
 
@@ -324,4 +335,220 @@ fn every_room_is_built_the_same_from_bank_3() {
         "only {different} of {} rooms built anything different",
         rooms.len()
     );
+}
+
+const AY_FREE: &str = "assemblies/pentagram/out/ay free fixed.szx";
+const AY_FREE_MAP: &str = "assemblies/pentagram/out/ay free fixed.map";
+
+// Stage 3 puts the sound on the AY, queued and played by an IM 2 interrupt,
+// instead of the beeper's waiting loops, and moves four sprites to make room
+// for the interrupt's table. The sound is no part of the game, so the game
+// has to be the same pass for pass as the room-bank build it was made from.
+#[test]
+fn the_ay_build_plays_the_same_game_pass_for_pass() {
+    if !have(&[BANKED, BANKED_MAP, AY_FREE, AY_FREE_MAP, "roms/128.rom"]) {
+        return;
+    }
+    let banked = play_by_pass(BANKED, BANKED_MAP, 300);
+    let ay = play_by_pass(AY_FREE, AY_FREE_MAP, 300);
+    assert_eq!(
+        first_difference(&banked, &ay),
+        None,
+        "walking from the start of a game"
+    );
+}
+
+// And the sound has to be there: the interrupt taken on most frames (only the
+// sprite drawer has it off), and the AY given tones while Sabreman walks
+// about, footsteps and all.
+#[test]
+fn the_ay_build_plays_its_sound_on_the_interrupt() {
+    if !have(&[AY_FREE, AY_FREE_MAP, "roms/128.rom"]) {
+        return;
+    }
+    let mut spec = at_first_pass(AY_FREE, AY_FREE_MAP);
+    let ticks_at = address(AY_FREE_MAP, "ay_ticks");
+    let ticks =
+        |s: &Spectrum| u16::from_le_bytes([s.bus.peek_raw(ticks_at), s.bus.peek_raw(ticks_at + 1)]);
+    let (frame, tick) = (spec.bus.frame, ticks(&spec));
+    let t = spec.bus.model.frame_t();
+    let mut tones = std::collections::BTreeSet::new();
+    for f in 0..1_000usize {
+        let (row, bit) = WALK[f / 50 % WALK.len()];
+        for (r, b) in WALK {
+            key(&mut spec, r, b, (r, b) == (row, bit));
+        }
+        spec.run(t);
+        let regs = spec.bus.audio.ay.regs;
+        tones.insert(u16::from_le_bytes([regs[0], regs[1] & 0x0F]));
+    }
+    let (frames, taken) = (
+        spec.bus.frame - frame,
+        u64::from(ticks(&spec).wrapping_sub(tick)),
+    );
+    eprintln!(
+        "{taken} interrupts in {frames} frames; {} tones",
+        tones.len()
+    );
+    // Some are lost while the sprite drawer has interrupts off, as in Alien
+    // 8's and Knight Lore's stage 3; stage 4 takes them inside sprites.
+    assert!(
+        taken * 10 >= frames * 6,
+        "{taken} interrupts taken in {frames} frames"
+    );
+    assert_eq!(spec.cpu.im, 2, "the interrupt mode");
+    assert!(
+        tones.len() > 3,
+        "only {} tones set while walking",
+        tones.len()
+    );
+}
+
+// Stage 3 moved the last four sprites out of the way of the interrupt's
+// table. Walking may never draw them, so every one of the 172 object types is
+// drawn through the game's own draw_sprite in both builds, aligned and not,
+// and the buffers compared: a sprite left behind would draw the interrupt's
+// table. The first room record is the scratch record (each draw is on a copy
+// of the machine).
+#[test]
+fn every_sprite_draws_the_same_after_the_move() {
+    if !have(&[BANKED, BANKED_MAP, AY_FREE, AY_FREE_MAP, "roms/128.rom"]) {
+        return;
+    }
+    let starts = [
+        (at_first_pass(BANKED, BANKED_MAP), BANKED_MAP),
+        (at_first_pass(AY_FREE, AY_FREE_MAP), AY_FREE_MAP),
+    ];
+    let mut drawn = 0;
+    for kind in 0..172u8 {
+        for x in [0x40u8, 0x43] {
+            let buffers: Vec<Vec<u8>> = starts
+                .iter()
+                .map(|(start, map)| {
+                    let mut spec = start.clone();
+                    let buffer = address(map, "title_picture");
+                    for i in 0..0x1800 {
+                        spec.bus.poke(buffer + i, 0);
+                    }
+                    let ix = address(map, "room_records_start");
+                    spec.bus.poke(ix, kind);
+                    spec.bus.poke(ix + 7, 0);
+                    spec.bus.poke(ix + 0x1A, x);
+                    spec.bus.poke(ix + 0x1B, 0x40);
+                    spec.cpu.ix = ix;
+                    call(&mut spec, address(map, "draw_sprite"));
+                    (buffer..buffer + 0x1800)
+                        .map(|a| spec.bus.peek_raw(a))
+                        .collect()
+                })
+                .collect();
+            if let Some(i) = buffers[0].iter().zip(&buffers[1]).position(|(a, b)| a != b) {
+                panic!(
+                    "type ${kind:02X} at x ${x:02X}: buffer byte {i} is ${:02X} and ${:02X}",
+                    buffers[0][i], buffers[1][i]
+                );
+            }
+            drawn += usize::from(buffers[0].iter().any(|b| *b != 0));
+        }
+    }
+    assert!(
+        drawn > 200,
+        "only {drawn} of 344 draws put anything in the buffer"
+    );
+}
+
+const RATE: f64 = 48_000.0;
+
+/// The loudest pitch in 85ms either side of each 20ms, or 0 where it is
+/// quiet.
+fn pitches(samples: &[f32]) -> Vec<f64> {
+    use zx_rustrum::scope;
+    let hop = (RATE / 50.0) as usize;
+    samples
+        .windows(4096)
+        .step_by(hop)
+        .map(|w| {
+            let rms = (w.iter().map(|s| s * s).sum::<f32>() / 4096.0).sqrt();
+            if rms < 0.01 {
+                0.0
+            } else {
+                scope::loudest(&scope::spectrum(w), RATE).map_or(0.0, |(hz, _)| hz)
+            }
+        })
+        .collect()
+}
+
+/// Runs of one pitch within 6%: where each starts, its pitch, its length.
+fn runs(p: &[f64]) -> Vec<(usize, f64, usize)> {
+    let mut out: Vec<(usize, f64, usize)> = Vec::new();
+    for (i, hz) in p.iter().enumerate() {
+        match out.last_mut() {
+            Some((_, last, n)) if *last > 0.0 && *hz > 0.0 && (hz / *last - 1.0).abs() < 0.06 => {
+                *n += 1
+            }
+            _ => out.push((i, *hz, 1)),
+        }
+    }
+    out.retain(|(_, hz, _)| *hz > 0.0);
+    out
+}
+
+// The menu's tune moved from the CPU's loops to the interrupt and the AY's
+// tone registers, and has to be the beeper build's tune: the stage 1 build
+// and the AY build, both started from entry on a 128K, the first 600 frames
+// of the menu. Every note the beeper build holds for 120ms or more must be
+// what the AY build plays in the middle of it, to 6%, which checks the tempo
+// as well as the pitch: a tune that ran fast or slow would drift out of line.
+// Compared by time, not run by run as Alien 8's is, because Pentagram's tune
+// has notes 5.5% apart (530 and 559Hz) and the AY's fading notes read up to
+// 5% off (Alien 8's stage 3 has why): run by run, one 530Hz note came out as
+// 522 then 553 in the AY build and stayed whole in the beeper's, and every
+// AY note's run was a 20ms or two short as it faded. The notes have to be
+// heard for most of the tune, not only start right.
+#[test]
+fn the_menu_tune_is_the_beeper_builds_note_for_note() {
+    if !have(&[STAGE1, AY_FREE, "roms/128.rom"]) {
+        return;
+    }
+    let tune = |snap: &str| {
+        let mut spec = machine(snap);
+        spec.bus.audio.volume = 1.0;
+        spec.bus.audio.tap = Some(Vec::new());
+        let t = spec.bus.model.frame_t();
+        for _ in 0..600 {
+            spec.run(t);
+        }
+        let samples = spec.bus.audio.tap.take().unwrap();
+        let steps: Vec<f32> = samples[48_000..]
+            .chunks(960)
+            .map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).sqrt())
+            .collect();
+        let loud = steps.iter().fold(0f32, |m, r| m.max(*r));
+        let heard = steps.iter().filter(|r| **r > loud / 10.0).count() as f64 / steps.len() as f64;
+        (pitches(&samples), heard)
+    };
+    let ((beeper, heard_beeper), (ay, heard_ay)) = (tune(STAGE1), tune(AY_FREE));
+    assert!(
+        heard_ay > 0.75,
+        "the tune is heard in {:.0}% of its 20ms steps, the beeper build's in {:.0}%",
+        heard_ay * 100.0,
+        heard_beeper * 100.0
+    );
+    let notes: Vec<_> = runs(&beeper)
+        .into_iter()
+        .filter(|(_, _, n)| *n >= 6)
+        .collect();
+    assert!(notes.len() >= 24, "the beeper build's tune: {notes:.0?}");
+    for (start, want, n) in &notes {
+        let mid = start + n / 2;
+        let got = ay.get(mid).copied().unwrap_or(0.0);
+        assert!(
+            (got / want - 1.0).abs() < 0.06,
+            "the beeper build's {want:.0}Hz from step {start} for {n}: the AY build is at \
+             {got:.0}Hz in the middle of it\nbeeper {:.0?}\nAY {:.0?}",
+            runs(&beeper),
+            runs(&ay)
+        );
+    }
+    eprintln!("{} notes the same", notes.len());
 }
