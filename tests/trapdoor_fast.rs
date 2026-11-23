@@ -742,17 +742,57 @@ fn notes(samples: &[f32]) -> Vec<(f64, usize)> {
 // both before they are compared. The drums have not been listened to.
 #[test]
 fn the_menu_tune_is_the_beeper_builds_note_for_note() {
-    if !have(&[STAGE1_START, AY_FREE_START, "roms/48.rom", "roms/128.rom"]) {
+    if !have(&[
+        STAGE1_START,
+        AY_FREE_START,
+        STAGE1_BIN,
+        STAGE1_MAP,
+        AY_FREE_BIN,
+        AY_FREE_MAP,
+        "roms/48.rom",
+        "roms/128.rom",
+    ]) {
         return;
     }
-    let tune = |snap: &str| {
+    let tune = |snap: &str, build: &Build| {
         let mut spec = at_the_menu(snap);
-        frames(&mut spec, 700);
+        // The voices, with the drum notes taken out, from a drum note's start
+        // to the next note's in each build. Drums are tested on their own, and
+        // a snare's body or a roll's tone would read here as notes. On the AY
+        // the roll sounds on for about two frames under the note after it;
+        // its last clicks are at 41-46Hz, under the 60Hz that notes() reads
+        // from, so they are not taken for notes. Blanking the whole roll in
+        // both builds was tried, and cut those two frames from the AY's next
+        // note and not the beeper's.
+        let (drum_note, next_note) = (build.at("tune_drums"), build.at("play_tune"));
+        let (t0, per) = (spec.bus.total_t(), spec.bus.audio.t_per_sample());
+        let end = t0 + 700 * spec.bus.model.frame_t() as u64;
+        let mut in_drum = false;
+        let mut drums: Vec<(usize, usize)> = Vec::new();
+        while spec.bus.total_t() < end {
+            let pc = spec.cpu.pc;
+            if pc == drum_note {
+                in_drum = true;
+            } else if pc == next_note {
+                in_drum = false;
+            }
+            if in_drum {
+                let at = ((spec.bus.total_t() - t0) as f64 / per) as usize;
+                match drums.last_mut() {
+                    Some((_, e)) if at <= *e + 1 => *e = at,
+                    _ => drums.push((at, at)),
+                }
+            }
+            spec.step_instruction();
+        }
+        let mut samples = spec.bus.audio.tap.take().unwrap();
+        for (a, e) in drums {
+            for x in samples.iter_mut().take(e + 1).skip(a) {
+                *x = 0.0;
+            }
+        }
         let mut runs: Vec<(f64, usize)> = Vec::new();
-        for (hz, n) in notes(spec.bus.audio.tap.as_ref().unwrap())
-            .into_iter()
-            .filter(|(_, n)| *n >= 6)
-        {
+        for (hz, n) in notes(&samples).into_iter().filter(|(_, n)| *n >= 6) {
             match runs.last_mut() {
                 Some((last, m)) if (hz / *last - 1.0).abs() < 0.07 => *m += n,
                 _ => runs.push((hz, n)),
@@ -760,7 +800,10 @@ fn the_menu_tune_is_the_beeper_builds_note_for_note() {
         }
         runs
     };
-    let (beeper, ay) = (tune(STAGE1_START), tune(AY_FREE_START));
+    let (beeper, ay) = (
+        tune(STAGE1_START, &Build::load(STAGE1_BIN, STAGE1_MAP)),
+        tune(AY_FREE_START, &Build::load(AY_FREE_BIN, AY_FREE_MAP)),
+    );
     assert!(beeper.len() >= 40, "the beeper build's tune: {beeper:.0?}");
     for (i, ((want, wn), (got, gn))) in beeper.iter().zip(&ay).take(40).enumerate() {
         assert!(
@@ -1882,13 +1925,16 @@ fn drum_samples(
     spec.bus.poke(PARK, 0x18);
     spec.bus.poke(PARK + 1, 0xFE);
     spec.cpu.pc = PARK;
-    // The tune plays with interrupts off on the 48K, and nothing of the AY
-    // build's interrupt is needed for a drum.
-    spec.cpu.iff1 = false;
-    spec.cpu.iff2 = false;
+    // The tune plays with interrupts off on the 48K. The AY build keeps its
+    // interrupt on, which plays a drum roll, and the roll goes on after its
+    // note has ended: a dozen frames more hear it out.
+    if !build.has_ay() {
+        spec.cpu.iff1 = false;
+        spec.cpu.iff2 = false;
+    }
     (spec.cpu.b, spec.cpu.c, spec.cpu.d) = (b, c, d);
     call(&mut spec, build.at(routine));
-    frames(&mut spec, 3);
+    frames(&mut spec, 12);
     spec.bus.audio.tap.take().unwrap()
 }
 
@@ -1900,9 +1946,12 @@ fn show_shares(shares: &[f64]) -> String {
         .join(" ")
 }
 
-// The effects stretched by bytes of the ROM, and the tune's drums, must put
-// their sound where the beeper build did: the centroid of the energy within
-// a factor of two, the whole report printed either way. Pitch for pitch means
+// The effects stretched by bytes of the ROM, and the tune's drum roll, must
+// put their sound where the beeper build did: the centroid of the energy
+// within a factor of two, the whole report printed either way. The drum beats
+// are printed and not held to it: they are a snare now, by the user's choice,
+// with a body at 190Hz the beeper's flat burst never had
+// (a_drum_beat_dies_away_like_a_snare). Pitch for pitch means
 // nothing for these, which is why every_effect_sounds_as_the_beeper_builds_did
 // compares only their length.
 //
@@ -1920,7 +1969,9 @@ fn show_shares(shares: &[f64]) -> String {
 // still five bits in eight, 3.5kHz on the beeper, and was 8.4kHz on the AY;
 // noise period 20 measured 3.6kHz. The roll is the ROM's BEEPER falling click
 // by click, 0.36kHz with two thirds of it under 125Hz, and was the drums'
-// noise at 8.4kHz.
+// noise at 8.4kHz. A tone set click by click measured 0.20kHz, since each of
+// the beeper's clicks begins with a narrow pulse a square wave does not have;
+// the roll moved on by the interrupt, a pitch a frame, measures 0.37kHz.
 //
 // Effects 8 and 15 are plain tones, which the AY build already plays as the
 // beeper did: the control, which reads alike.
@@ -1992,6 +2043,7 @@ fn the_noisy_effects_and_the_drums_sound_where_the_beeper_builds_did() {
     )];
     let mut wrong = Vec::new();
     let mut compare = |name: String, want: Vec<f32>, got: Vec<f32>| {
+        let held = !name.starts_with("noise_burst");
         let ((ws, wc), (gs, gc)) = (band_shares(&want), band_shares(&got));
         report.push(format!(
             "{:<24} {}   {wc:5.0}Hz",
@@ -2003,7 +2055,7 @@ fn the_noisy_effects_and_the_drums_sound_where_the_beeper_builds_did() {
             format!("{name} AY"),
             show_shares(&gs)
         ));
-        if !(0.5..=2.0).contains(&(gc / wc)) {
+        if held && !(0.5..=2.0).contains(&(gc / wc)) {
             wrong.push(format!(
                 "{name}: {wc:.0}Hz on the beeper, {gc:.0}Hz on the AY"
             ));
@@ -2035,4 +2087,181 @@ fn the_noisy_effects_and_the_drums_sound_where_the_beeper_builds_did() {
         wrong.join("\n"),
         report.join("\n")
     );
+}
+
+#[test]
+#[ignore]
+fn probe_note_lengths() {
+    for (snap, bin, mapf) in [
+        (STAGE1_START, STAGE1_BIN, STAGE1_MAP),
+        (AY_FREE_START, AY_FREE_BIN, AY_FREE_MAP),
+    ] {
+        let b = Build::load(bin, mapf);
+        let mut spec = at_the_menu(snap);
+        let (tune, burst, roll, two, rest) = (
+            b.at("play_tune"),
+            b.at("noise_burst"),
+            b.at("drum_roll"),
+            b.at("tune_two_voices"),
+            b.at("tune_rest"),
+        );
+        let t0 = spec.bus.total_t();
+        let mut last = 0u64;
+        let mut kind = String::new();
+        let mut out = Vec::new();
+        while spec.bus.total_t() < t0 + 1500 * 70_000 {
+            let pc = spec.cpu.pc;
+            let t = spec.bus.total_t() - t0;
+            if pc == tune {
+                if !kind.is_empty() {
+                    out.push(format!("{kind}{}", (t - last) / 1000));
+                }
+                last = t;
+                kind.clear();
+            } else if pc == burst && !kind.contains('b') {
+                kind.push_str(&format!("b{:02X}:", spec.cpu.d));
+            } else if pc == roll {
+                kind.push_str(&format!("R{:02X}:", spec.cpu.b));
+            } else if pc == two && kind.is_empty() {
+                kind.push_str("n:");
+            } else if pc == rest && kind.is_empty() {
+                kind.push_str("r:");
+            }
+            spec.step_instruction();
+        }
+        eprintln!("{snap}\n{}", out.join(" "));
+    }
+}
+
+// The drum roll's note lasts as long as any other note, so the tune keeps its
+// beat. Played in the foreground it did not: 725,000 T-states against a note's
+// 591,000 on the beeper, and 920,000 on the AY, where the copy of the ROM's
+// BEEPER that timed it ran in contended memory. Every roll dropped the tune
+// a beat behind. The roll now sounds from the interrupt and goes on under the
+// note after it, which is checked too: a roll that stopped at its note's end
+// would be the old roll cut short rather than one that lets the tune go on.
+#[test]
+fn the_drum_roll_keeps_the_beat_and_sounds_on_under_the_next_note() {
+    if !have(&[AY_FREE_START, AY_FREE_BIN, AY_FREE_MAP, "roms/128.rom"]) {
+        return;
+    }
+    let build = Build::load(AY_FREE_BIN, AY_FREE_MAP);
+    let mut spec = at_the_menu(AY_FREE_START);
+    let (next_note, roll, two_voices) = (
+        build.at("play_tune"),
+        build.at("drum_roll"),
+        build.at("tune_two_voices"),
+    );
+    // A build whose roll does not sound on has no roll_left.
+    let roll_left = build.labels.get("roll_left").copied();
+    let t0 = spec.bus.total_t();
+    let (mut started, mut kind) = (0u64, "");
+    let (mut notes, mut rolls, mut sounding_on) = (Vec::new(), Vec::new(), 0);
+    while spec.bus.total_t() < t0 + 700 * 70_908 {
+        let pc = spec.cpu.pc;
+        let t = spec.bus.total_t();
+        if pc == next_note {
+            match kind {
+                "note" => notes.push(t - started),
+                "roll" => {
+                    rolls.push(t - started);
+                    sounding_on +=
+                        usize::from(roll_left.is_some_and(|a| spec.bus.peek_raw(a) != 0));
+                }
+                _ => {}
+            }
+            (started, kind) = (t, "");
+        } else if pc == two_voices && kind.is_empty() {
+            kind = "note";
+        } else if pc == roll {
+            kind = "roll";
+        }
+        spec.step_instruction();
+    }
+    let note = notes.iter().sum::<u64>() / notes.len().max(1) as u64;
+    assert!(rolls.len() >= 3, "the tune should roll the drum: {rolls:?}");
+    for long in &rolls {
+        assert!(
+            long.abs_diff(note) * 100 <= note * 3,
+            "a drum roll's note lasts {long} T-states and a note {note}: {rolls:?}"
+        );
+    }
+    assert_eq!(
+        sounding_on,
+        rolls.len(),
+        "every roll should still be sounding as the note after it begins"
+    );
+}
+
+// A drum beat is struck like a snare, by the user's choice: noise and a tone
+// of 190Hz together, dying away on the AY's envelope in about a tenth of a
+// second. The beeper build's drum was a burst that held its level to the end,
+// and so was the AY's until now. Measured from the loudest 20ms of the beat's
+// first 40ms to the 20ms that begin 80ms after it starts, it must fall by
+// 12dB, while the beat is still going on: the burst lasts about 160ms. Taken
+// from the loudest 20ms anywhere, the old flat burst passed, since its
+// loudest could be near its end and 80ms after that is silence; and the noise must
+// still be there, a quarter of the energy above 2kHz, or it is a tom. The
+// level is taken above 125Hz: the AY's output is all on one side of zero, and
+// as the envelope takes it down the DC blocker settles with a slow swing of
+// its own, which held a plain RMS at -11.6dB after 80ms.
+#[test]
+fn a_drum_beat_dies_away_like_a_snare() {
+    if !have(&[
+        STATES[0],
+        STAGE1_BIN,
+        STAGE1_MAP,
+        AY_FREE_BIN,
+        AY_FREE_MAP,
+        "roms/48.rom",
+        "roms/128.rom",
+    ]) {
+        return;
+    }
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let free = Build::load(AY_FREE_BIN, AY_FREE_MAP);
+    let original = original_at_pass(STATES[0], &stage1);
+    for pattern in [0xFFu8, 0x07, 0x01] {
+        let samples = drum_samples(&original, &stage1, &free, "noise_burst", (0, 0x17, pattern));
+        const N: usize = 1024;
+        let floor = (125.0 / RATE * N as f64) as usize;
+        let level = |at: usize| -> f64 {
+            scope::spectrum(&samples[at..at + N])
+                .iter()
+                .skip(floor)
+                .map(|db| 10f64.powf(f64::from(*db) / 10.0))
+                .sum()
+        };
+        let step = N / 4;
+        let peak = (0..samples.len() - N)
+            .step_by(step)
+            .map(&level)
+            .fold(0.0, f64::max);
+        let onset = (0..samples.len() - N)
+            .step_by(step)
+            .find(|&at| level(at) > peak / 100.0)
+            .unwrap();
+        let loudest = (onset..onset + (RATE * 0.04) as usize)
+            .step_by(step)
+            .max_by(|a, b| level(*a).total_cmp(&level(*b)))
+            .unwrap();
+        let later = onset + (RATE * 0.08) as usize;
+        let fall = 10.0 * (level(loudest) / level(later).max(1e-30)).log10();
+        let (shares, _) = band_shares(&samples);
+        let high: f64 = shares[5..].iter().sum();
+        eprintln!(
+            "drum ${pattern:02X}: down {fall:.1}dB 80ms in, {high:.0}% above 2kHz: {}",
+            show_shares(&shares)
+        );
+        assert!(
+            fall >= 12.0,
+            "drum ${pattern:02X}: 80ms after its loudest it has fallen only {fall:.1}dB above \
+             125Hz"
+        );
+        assert!(
+            high >= 25.0,
+            "drum ${pattern:02X}: only {high:.0}% of its energy is above 2kHz: {}",
+            show_shares(&shares)
+        );
+    }
 }
