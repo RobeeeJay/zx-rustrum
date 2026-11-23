@@ -82,6 +82,16 @@ fn start_a_game(spec: &mut Spectrum) {
 /// Interface 2's 9, 6, 9 and 7: up, left, up, right, in turn.
 const WALK: [(usize, u8); 4] = [(4, 1), (4, 4), (4, 1), (4, 3)];
 
+/// The stack's top: $5E00, where the loader put it, until small.py moved it.
+fn stack_top(map: &str) -> u16 {
+    let text = std::fs::read_to_string(map).unwrap();
+    if text.lines().any(|l| l.starts_with("stack_top $")) {
+        address(map, "stack_top")
+    } else {
+        0x5E00
+    }
+}
+
 /// Where the room data starts: `room_sizes` until the room bank moved it,
 /// `room_data` in bank 3 after.
 fn room_data(map: &str) -> u16 {
@@ -118,6 +128,14 @@ fn comparable(spec: &Spectrum, map: &str) -> Vec<u8> {
     for at in [0xA712u16, 0xA719, 0xA71B] {
         let i = 0x1B00 + usize::from(at - STATE.start);
         let word = u16::from_le_bytes([state[i], state[i + 1]]).wrapping_sub(list);
+        state[i..i + 2].copy_from_slice(&word.to_le_bytes());
+    }
+    // $A73E is where the main loop saves SP and $A717 where the sprite drawer
+    // does, and the stack moves (small.py step 1): compared as how far below
+    // the stack's top they are.
+    for at in [0xA73Eu16, 0xA717] {
+        let i = 0x1B00 + usize::from(at - STATE.start);
+        let word = stack_top(map).wrapping_sub(u16::from_le_bytes([state[i], state[i + 1]]));
         state[i..i + 2].copy_from_slice(&word.to_le_bytes());
     }
     state
@@ -587,7 +605,7 @@ fn busy_machine(sna: &[u8], snap: &str, map: &str) -> Spectrum {
         spec.bus.poke(p + 1, (list >> 8) as u8);
     }
     spec.cpu.pc = address(map, "check_room_changed");
-    spec.cpu.sp = 0x5E00;
+    spec.cpu.sp = stack_top(map);
     let ay = std::fs::read_to_string(map)
         .unwrap()
         .contains("\nay_vectors $");
@@ -623,8 +641,18 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (STAGE1, STAGE1_MAP),
         (BANKED, BANKED_MAP),
         (AY_FREE, AY_FREE_MAP),
+        (SMALL1, SMALL1_MAP),
+        (SMALL2, SMALL2_MAP),
+        (SMALL, SMALL_MAP),
     ]
 }
+
+const SMALL1: &str = "assemblies/pentagram/out/small1 fixed.szx";
+const SMALL1_MAP: &str = "assemblies/pentagram/out/small1 fixed.map";
+const SMALL2: &str = "assemblies/pentagram/out/small2 fixed.szx";
+const SMALL2_MAP: &str = "assemblies/pentagram/out/small2 fixed.map";
+const SMALL: &str = "assemblies/pentagram/out/small fixed.szx";
+const SMALL_MAP: &str = "assemblies/pentagram/out/small fixed.map";
 
 fn busy_files() -> Vec<String> {
     let mut need: Vec<String> = BUSY
@@ -804,4 +832,68 @@ fn profile_the_ay_build() {
     }
     std::fs::write("assemblies/pentagram/out/profile.txt", &out).unwrap();
     eprint!("{out}");
+}
+
+// The stack moved out of contended memory (small.py step 1) into the 149
+// bytes below the interrupt's jump that the moved sprites left, with a rock
+// wall's sprite below them. Filled with a marker, played walking and in each
+// busy room, it must never be written within 32 bytes of the sprite: the
+// AY build's stack, interrupt included, went 76 bytes deep.
+#[test]
+fn the_stack_stays_in_its_room() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    // $A40F is where the first moved sprite began; the rock wall below it
+    // stayed where it was.
+    let (top, floor) = (stack_top(SMALL_MAP), 0xA40F);
+    let lowest = |spec: &Spectrum| (floor..top).find(|a| spec.bus.peek_raw(*a) != 0xA5);
+    // Up to SP, or, when SP is inside a sprite, up to where the drawer saved
+    // it: below that is free.
+    let fill = |spec: &mut Spectrum| {
+        let mut sp = spec.cpu.sp;
+        if !(floor..=top).contains(&sp) {
+            sp = u16::from_le_bytes([spec.bus.peek_raw(0xA717), spec.bus.peek_raw(0xA718)]);
+        }
+        assert!(
+            (floor..=top).contains(&sp),
+            "SP ${sp:04X} is not in the stack"
+        );
+        for a in floor..sp {
+            spec.bus.poke(a, 0xA5);
+        }
+    };
+    let mut deepest = top;
+    let mut spec = machine(SMALL);
+    start_a_game(&mut spec);
+    fill(&mut spec);
+    let t = spec.bus.model.frame_t();
+    for f in 0..3_000usize {
+        let (row, bit) = WALK[f / 50 % WALK.len()];
+        for (r, b) in WALK {
+            key(&mut spec, r, b, (r, b) == (row, bit));
+        }
+        spec.run(t);
+    }
+    deepest = deepest.min(lowest(&spec).unwrap_or(top));
+    for frame in BUSY {
+        let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
+        let mut spec = busy_machine(&sna, SMALL, SMALL_MAP);
+        fill(&mut spec);
+        for _ in 0..1_000 {
+            spec.run(t);
+        }
+        deepest = deepest.min(lowest(&spec).unwrap_or(top));
+    }
+    eprintln!(
+        "the stack reached ${deepest:04X}, {} bytes deep, {} clear",
+        top - deepest,
+        deepest - floor
+    );
+    assert!(
+        deepest >= floor + 32,
+        "the stack reached ${deepest:04X}, {} bytes from the sprite below it",
+        deepest - floor
+    );
 }
