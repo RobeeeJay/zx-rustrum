@@ -142,6 +142,13 @@ fn comparable(spec: &Spectrum, map: &str) -> Vec<u8> {
     // still on the stack, so it is saved deeper; left out, like $A71B.
     let i = 0x1B00 + usize::from(0xA717 - STATE.start);
     state[i..i + 2].copy_from_slice(&[0, 0]);
+    // $A732 is the font print_char reads, one of two among the sprites,
+    // which memory.py moves into bank 0 together: compared as how far it is
+    // from digits_font.
+    let i = 0x1B00 + usize::from(0xA732 - STATE.start);
+    let word =
+        u16::from_le_bytes([state[i], state[i + 1]]).wrapping_sub(address(map, "digits_font"));
+    state[i..i + 2].copy_from_slice(&word.to_le_bytes());
     // A record's +$10 may point into the object store, which is in the code
     // area and moves (a carryable thing's place in the store, set when a room
     // is built): compared as an offset into it.
@@ -606,8 +613,13 @@ const BUSY: [u32; 3] = [40_000, 103_000, 69_000];
 fn busy_machine(sna: &[u8], snap: &str, map: &str) -> Spectrum {
     let at = |a: u16| sna[27 + usize::from(a) - 0x4000];
     let mut spec = machine(snap);
-    for a in (0x4000..0x5B00).chain(STATE).chain(0xD88F..0xF08F) {
+    for a in (0x4000..0x5B00).chain(STATE) {
         spec.bus.poke(a, at(a));
+    }
+    // The buffer, wherever the build has it (memory.py moves it to $8000).
+    let buffer = address(map, "title_picture");
+    for i in 0..0x1800u16 {
+        spec.bus.poke(buffer + i, at(0xD88F + i));
     }
     let store = address(map, "object_store");
     for i in 0..18 * 16 {
@@ -632,6 +644,13 @@ fn busy_machine(sna: &[u8], snap: &str, map: &str) -> Spectrum {
         .wrapping_add(room_data(map));
     spec.bus.poke(0xA73A, kinds as u8);
     spec.bus.poke(0xA73B, (kinds >> 8) as u8);
+    // The font pointer: the original's digits_font is at $8355; memory.py
+    // moves the fonts with the sprites.
+    let font = u16::from_le_bytes([at(0xA732), at(0xA733)])
+        .wrapping_sub(0x8355)
+        .wrapping_add(address(map, "digits_font"));
+    spec.bus.poke(0xA732, font as u8);
+    spec.bus.poke(0xA733, (font >> 8) as u8);
     let list = address(map, "l_B55A");
     for p in [0xA712u16, 0xA719, 0xA71B] {
         spec.bus.poke(p, list as u8);
@@ -685,8 +704,12 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (DRAWING1, DRAWING1_MAP),
         (DRAWING2, DRAWING2_MAP),
         (DRAWING3, DRAWING3_MAP),
+        (MEMORY1, MEMORY1_MAP),
     ]
 }
+
+const MEMORY1: &str = "assemblies/pentagram/out/memory1 fixed.szx";
+const MEMORY1_MAP: &str = "assemblies/pentagram/out/memory1 fixed.map";
 
 const DRAWING3: &str = "assemblies/pentagram/out/drawing3 fixed.szx";
 const DRAWING3_MAP: &str = "assemblies/pentagram/out/drawing3 fixed.map";
@@ -893,6 +916,12 @@ fn profile_the_latest_build() {
         );
     }
     std::fs::write("assemblies/pentagram/out/profile.txt", &out).unwrap();
+    // The T-states of every label, for memory.py to place code by: the
+    // hottest code a byte where memory is uncontended.
+    let raw: String = std::iter::once(format!("{total}\n"))
+        .chain(rows.iter().map(|(name, t)| format!("{name} {t}\n")))
+        .collect();
+    std::fs::write("assemblies/pentagram/out/profile-raw.txt", raw).unwrap();
     eprint!("{out}");
 }
 
@@ -1130,4 +1159,47 @@ fn every_pile_is_drawn_in_the_same_order() {
         draws += want.iter().map(Vec::len).sum::<usize>();
     }
     assert!(draws > 1_000, "only {draws} draws in all three rooms");
+}
+
+// The menu prints its text with the fonts, which memory.py moves into bank 0
+// with the sprites (one of them sixteen bytes into a puff's picture), and
+// draws the title from the buffer. Every build, started from entry, must
+// draw the same menu as stage 1 at frame 300, and the same game screen after
+// a game is started.
+#[test]
+fn every_build_draws_the_menu_the_same() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    let screen = |spec: &Spectrum| -> Vec<u8> {
+        (0x4000..0x5B00u16).map(|a| spec.bus.peek_raw(a)).collect()
+    };
+    let run = |snap: &str| {
+        let mut spec = machine(snap);
+        let t = spec.bus.model.frame_t();
+        for _ in 0..300 {
+            spec.run(t);
+        }
+        let menu = screen(&spec);
+        start_a_game(&mut spec);
+        (menu, screen(&spec))
+    };
+    let (menu, game) = run(STAGE1);
+    assert!(
+        menu.iter().filter(|b| **b != 0).count() > 500,
+        "no menu at frame 300"
+    );
+    for (snap, _) in builds().into_iter().skip(1) {
+        let (m, g) = run(snap);
+        if let Some(i) = menu.iter().zip(&m).position(|(a, b)| a != b) {
+            panic!("{snap}: the menu differs at ${:04X}", 0x4000 + i);
+        }
+        if let Some(i) = game.iter().zip(&g).position(|(a, b)| a != b) {
+            panic!(
+                "{snap}: the game's first screen differs at ${:04X}",
+                0x4000 + i
+            );
+        }
+    }
 }

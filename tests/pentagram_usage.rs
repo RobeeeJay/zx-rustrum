@@ -282,3 +282,80 @@ fn which_rooms_are_busiest() {
     std::fs::write("assemblies/pentagram/out/busy.txt", &text).unwrap();
     eprint!("{}", text.lines().take(15).collect::<Vec<_>>().join("\n"));
 }
+
+// Mirrored copies of the sprites in another bank (memory.py) are exact only
+// if nothing but orient_sprite writes into sprite data: a write anywhere else
+// would reach one copy and not the other. Every write to $6DD7-$A708, the
+// sprite table, the sprites and the font, over the whole recording, by the
+// routine it was made in. Written to assemblies/pentagram/out/sprite-writers.txt.
+#[test]
+#[ignore]
+fn who_writes_the_sprites() {
+    if !inputs_present() {
+        eprintln!("no recording or ROM; skipping");
+        return;
+    }
+    let map = std::fs::read_to_string("assemblies/pentagram/out/original.map").unwrap();
+    let mut names: Vec<(u16, String)> = map
+        .lines()
+        .filter_map(|l| {
+            let (n, a) = l.split_once(" $")?;
+            Some((
+                u16::from_str_radix(a.split_whitespace().next()?, 16).ok()?,
+                n.to_string(),
+            ))
+        })
+        .filter(|(a, _)| *a >= 0xAE2F)
+        .collect();
+    names.sort();
+    let name = |a: u16| {
+        let i = names.partition_point(|(x, _)| *x <= a);
+        if i == 0 {
+            format!("${a:04X}")
+        } else {
+            names[i - 1].1.clone()
+        }
+    };
+    let recording = zx_rustrum::rzx::parse(&std::fs::read(RECORDING).unwrap()).unwrap();
+    let snap = recording.snapshot.clone().unwrap();
+    let mut spec = Spectrum::with_model(Model::Spectrum48);
+    spec.load_rom(&std::fs::read("roms/48.rom").unwrap());
+    zx_rustrum::snapshot::load_bytes(&mut spec, &snap.extension, &snap.data).unwrap();
+    spec.bus.playback = Some(Playback::default());
+    spec.bus.breaks.write_range = Some((0x6DD7, 0xA708));
+    let mut writers: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut carry = 0;
+    for frame in 0..recording.len() {
+        let f = &recording.frames[frame];
+        let (asked, left) = zx_rustrum::rzx::owed(f.fetches.max(1) as u32, carry);
+        spec.bus
+            .playback
+            .as_mut()
+            .unwrap()
+            .start_frame(f.inputs.clone());
+        let mut done = 0u32;
+        while done < asked {
+            let (stop, n) = spec.run_fetches(asked - done);
+            done += n;
+            match stop {
+                Stop::Budget => {}
+                Stop::Watched(_, pc) => *writers.entry(name(pc)).or_default() += 1,
+                other => panic!("frame {frame}: stopped by {other:?}"),
+            }
+        }
+        carry = left + done.saturating_sub(asked);
+        spec.bus.end_frame_here();
+        spec.bus.raise_interrupt();
+        let playback = spec.bus.playback.as_ref().unwrap();
+        assert!(
+            playback.short == 0 && playback.unread == 0,
+            "adrift at frame {frame}"
+        );
+    }
+    let text: String = writers
+        .iter()
+        .map(|(n, c)| format!("{c:9} {n}\n"))
+        .collect();
+    std::fs::write("assemblies/pentagram/out/sprite-writers.txt", &text).unwrap();
+    eprint!("{text}");
+}
