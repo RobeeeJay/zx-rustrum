@@ -130,6 +130,18 @@ fn comparable(spec: &Spectrum, map: &str) -> Vec<u8> {
         let word = u16::from_le_bytes([state[i], state[i + 1]]).wrapping_sub(list);
         state[i..i + 2].copy_from_slice(&word.to_le_bytes());
     }
+    // $A71B is where the drawing order's scan had got to, written by
+    // draw_in_order_next before every read: what is left in it after a pass
+    // is never used. Going back one step (drawing.py 3) ends the scan
+    // somewhere else on the way to the same order, so it is left out; the
+    // order itself is checked by every_pile_is_drawn_in_the_same_order.
+    let i = 0x1B00 + usize::from(0xA71B - STATE.start);
+    state[i..i + 2].copy_from_slice(&[0, 0]);
+    // $A717 is where the sprite drawer saves SP while it reads a sprite,
+    // written before every read. Going back draws with the chain's steps
+    // still on the stack, so it is saved deeper; left out, like $A71B.
+    let i = 0x1B00 + usize::from(0xA717 - STATE.start);
+    state[i..i + 2].copy_from_slice(&[0, 0]);
     // A record's +$10 may point into the object store, which is in the code
     // area and moves (a carryable thing's place in the store, set when a room
     // is built): compared as an offset into it.
@@ -140,10 +152,9 @@ fn comparable(spec: &Spectrum, map: &str) -> Vec<u8> {
             state[i..i + 2].copy_from_slice(&(word - store).to_le_bytes());
         }
     }
-    // $A73E is where the main loop saves SP and $A717 where the sprite drawer
-    // does, and the stack moves (small.py step 1): compared as how far below
-    // the stack's top they are.
-    for at in [0xA73Eu16, 0xA717] {
+    // $A73E is where the main loop saves SP, and the stack moves (small.py
+    // step 1): compared as how far below the stack's top it is.
+    for at in [0xA73Eu16] {
         let i = 0x1B00 + usize::from(at - STATE.start);
         let word = stack_top(map).wrapping_sub(u16::from_le_bytes([state[i], state[i + 1]]));
         state[i..i + 2].copy_from_slice(&word.to_le_bytes());
@@ -675,8 +686,12 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (FAST, FAST_MAP),
         (DRAWING1, DRAWING1_MAP),
         (DRAWING2, DRAWING2_MAP),
+        (DRAWING3, DRAWING3_MAP),
     ]
 }
+
+const DRAWING3: &str = "assemblies/pentagram/out/drawing3 fixed.szx";
+const DRAWING3_MAP: &str = "assemblies/pentagram/out/drawing3 fixed.map";
 
 const DRAWING2: &str = "assemblies/pentagram/out/drawing2 fixed.szx";
 const DRAWING2_MAP: &str = "assemblies/pentagram/out/drawing2 fixed.map";
@@ -886,16 +901,28 @@ fn profile_the_ay_build() {
 // bytes below the interrupt's jump that the moved sprites left, with a rock
 // wall's sprite below them. Filled with a marker, played walking and in each
 // busy room, it must never be written within 32 bytes of the sprite: the
-// AY build's stack, interrupt included, went 76 bytes deep.
+// AY build's stack, interrupt included, went 76 bytes deep. Every build since
+// is checked: the drawing order going back (drawing.py 3) keeps four bytes a
+// step of its chain on the stack, up to fifteen steps.
 #[test]
 fn the_stack_stays_in_its_room() {
+    for (snap, map) in [
+        (SMALL, SMALL_MAP),
+        (FAST, FAST_MAP),
+        (DRAWING3, DRAWING3_MAP),
+    ] {
+        stack_room(snap, map);
+    }
+}
+
+fn stack_room(snap: &str, map: &str) {
     let need = busy_files();
     if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
         return;
     }
     // $A40F is where the first moved sprite began; the rock wall below it
     // stayed where it was.
-    let (top, floor) = (stack_top(SMALL_MAP), 0xA40F);
+    let (top, floor) = (stack_top(map), 0xA40F);
     let lowest = |spec: &Spectrum| (floor..top).find(|a| spec.bus.peek_raw(*a) != 0xA5);
     // Up to SP, or, when SP is inside a sprite, up to where the drawer saved
     // it: below that is free.
@@ -913,7 +940,7 @@ fn the_stack_stays_in_its_room() {
         }
     };
     let mut deepest = top;
-    let mut spec = machine(SMALL);
+    let mut spec = machine(snap);
     start_a_game(&mut spec);
     fill(&mut spec);
     let t = spec.bus.model.frame_t();
@@ -927,7 +954,7 @@ fn the_stack_stays_in_its_room() {
     deepest = deepest.min(lowest(&spec).unwrap_or(top));
     for frame in BUSY {
         let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
-        let mut spec = busy_machine(&sna, SMALL, SMALL_MAP);
+        let mut spec = busy_machine(&sna, snap, map);
         fill(&mut spec);
         for _ in 0..1_000 {
             spec.run(t);
@@ -941,7 +968,7 @@ fn the_stack_stays_in_its_room() {
     );
     assert!(
         deepest >= floor + 32,
-        "the stack reached ${deepest:04X}, {} bytes from the sprite below it",
+        "{snap}: the stack reached ${deepest:04X}, {} bytes from the sprite below it",
         deepest - floor
     );
 }
@@ -1054,4 +1081,54 @@ fn every_build_draws_a_new_room_the_same() {
             }
         }
     }
+}
+
+/// The records drawn in each of `count` passes, in the order draw_object
+/// was called, standing still in a busy room. Interrupts are off: the
+/// sprite drawer turns them on after a sprite's first row, and one taken
+/// with PC at draw_object's entry would come back to it and count twice.
+fn drawn_in_order(sna: &[u8], snap: &str, map: &str, count: usize) -> Vec<Vec<u16>> {
+    let mut spec = busy_machine(sna, snap, map);
+    let (draw, end_of_pass) = (
+        address(map, "draw_object"),
+        address(map, "check_room_changed"),
+    );
+    let (mut out, mut pass, mut last) = (Vec::new(), Vec::new(), None);
+    while out.len() < count {
+        spec.cpu.iff1 = false;
+        if spec.cpu.pc == draw {
+            pass.push(spec.cpu.ix);
+        }
+        spec.step_instruction();
+        let n = passes(&spec);
+        if spec.cpu.pc == end_of_pass && last != Some(n) {
+            last = Some(n);
+            out.push(std::mem::take(&mut pass));
+        }
+    }
+    out
+}
+
+// The drawing order going back one step (drawing.py 3) has to draw every
+// object in the same order as starting again did: every draw_object call,
+// record by record, in 60 passes of each busy room, against stage 1. The
+// screen would show most changes of order, but not one between two sprites
+// that do not overlap.
+#[test]
+fn every_pile_is_drawn_in_the_same_order() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    let mut draws = 0;
+    for frame in BUSY {
+        let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
+        let want = drawn_in_order(&sna, STAGE1, STAGE1_MAP, 60);
+        let got = drawn_in_order(&sna, DRAWING3, DRAWING3_MAP, 60);
+        for (pass, (w, g)) in want.iter().zip(&got).enumerate() {
+            assert_eq!(w, g, "from frame {frame}, pass {pass}: the order drawn");
+        }
+        draws += want.iter().map(Vec::len).sum::<usize>();
+    }
+    assert!(draws > 1_000, "only {draws} draws in all three rooms");
 }
