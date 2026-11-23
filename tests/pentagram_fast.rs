@@ -946,6 +946,7 @@ fn the_stack_stays_in_its_room() {
         (SMALL, SMALL_MAP),
         (FAST, FAST_MAP),
         (DRAWING3, DRAWING3_MAP),
+        (MEMORY3, MEMORY3_MAP),
     ] {
         stack_room(snap, map);
     }
