@@ -359,3 +359,117 @@ fn who_writes_the_sprites() {
     std::fs::write("assemblies/pentagram/out/sprite-writers.txt", &text).unwrap();
     eprint!("{text}");
 }
+
+// memory.py keeps some sprites already shifted in the spare banks, and has
+// room for only some: which, by how much the original drew each sprite at
+// each shift, facing each way, over its recording. Facing is whether the
+// stored copy has been mirrored since the recording began (bit 6 of its
+// first byte), which is which of the rebuild's two copies it would come
+// from. Aligned draws (shift 0) are counted too, for the share of drawing
+// the copies could take. Writes assemblies/pentagram/out/shift-usage.txt:
+// label, offset from it, facing (0 as stored, 1 mirrored), shift, draws,
+// bytes drawn.
+#[test]
+#[ignore]
+fn how_often_each_sprite_is_drawn_at_each_shift() {
+    let map = "assemblies/pentagram/out/original.map";
+    let image = "assemblies/pentagram/out/original.bin";
+    if !inputs_present() || std::fs::metadata(image).is_err() {
+        eprintln!("no recording, ROM or original build; skipping");
+        return;
+    }
+    let mut labels: Vec<(u16, String)> = std::fs::read_to_string(map)
+        .unwrap()
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() == 2).then(|| {
+                (
+                    u16::from_str_radix(&f[1][1..], 16).unwrap(),
+                    f[0].to_string(),
+                )
+            })
+        })
+        .collect();
+    labels.sort();
+    let at = |name: &str| labels.iter().find(|(_, n)| n == name).unwrap().0;
+    let sprites: Vec<(u16, String)> = labels
+        .iter()
+        .filter(|(a, n)| n.starts_with("s_") || (*a >= 0x6DD7 && *a < 0xA709))
+        .cloned()
+        .collect();
+    let stored = std::fs::read(image).unwrap();
+    let clipped = at("sprite_clipped");
+    let recording = zx_rustrum::rzx::parse(&std::fs::read(RECORDING).unwrap()).unwrap();
+    let snap = recording.snapshot.clone().unwrap();
+    let mut spec = Spectrum::with_model(Model::Spectrum48);
+    spec.load_rom(&std::fs::read("roms/48.rom").unwrap());
+    zx_rustrum::snapshot::load_bytes(&mut spec, &snap.extension, &snap.data).unwrap();
+    spec.bus.playback = Some(Playback::default());
+    spec.breakpoints.push(clipped);
+    let mut counts = std::collections::BTreeMap::<(String, u16, u8, u8), (u64, u64)>::new();
+    let mut carry = 0;
+    for frame in 0..recording.len() {
+        let f = &recording.frames[frame];
+        let (asked, left) = zx_rustrum::rzx::owed(f.fetches.max(1) as u32, carry);
+        spec.bus
+            .playback
+            .as_mut()
+            .unwrap()
+            .start_frame(f.inputs.clone());
+        let mut done = 0u32;
+        while done < asked {
+            let (stop, n) = spec.run_fetches(asked - done);
+            done += n;
+            match stop {
+                Stop::Budget => {}
+                Stop::Breakpoint(_) => {
+                    let ix = spec.cpu.ix;
+                    let shift = spec.bus.peek_raw(ix.wrapping_add(0x1A)) & 7;
+                    let sprite =
+                        (u16::from(spec.cpu.d) << 8 | u16::from(spec.cpu.e)).wrapping_sub(2);
+                    let facing =
+                        (spec.bus.peek_raw(sprite) ^ stored[usize::from(sprite - 0x5B80)]) >> 6 & 1;
+                    let (base, name) = sprites.iter().rev().find(|(a, _)| *a <= sprite).unwrap();
+                    let bytes = u64::from(spec.bus.peek_raw(ix.wrapping_add(0x18)))
+                        * u64::from(spec.bus.peek_raw(ix.wrapping_add(0x19)));
+                    let e = counts
+                        .entry((name.clone(), sprite - base, facing, shift))
+                        .or_insert((0, 0));
+                    e.0 += 1;
+                    e.1 += bytes;
+                    // Past the breakpoint.
+                    spec.breakpoints.clear();
+                    done += spec.run_fetches(1).1;
+                    spec.breakpoints.push(clipped);
+                }
+                other => panic!("frame {frame}: stopped by {other:?}"),
+            }
+        }
+        carry = left + done.saturating_sub(asked);
+        spec.bus.end_frame_here();
+        spec.bus.raise_interrupt();
+        let playback = spec.bus.playback.as_ref().unwrap();
+        assert!(
+            playback.short == 0 && playback.unread == 0,
+            "adrift at frame {frame}"
+        );
+    }
+    let mut out = String::from("label offset facing shift draws bytes\n");
+    let (mut shifted, mut aligned) = (0u64, 0u64);
+    for ((name, offset, facing, shift), (draws, bytes)) in &counts {
+        out.push_str(&format!(
+            "{name} {offset} {facing} {shift} {draws} {bytes}\n"
+        ));
+        if *shift == 0 {
+            aligned += bytes
+        } else {
+            shifted += bytes
+        }
+    }
+    std::fs::write("assemblies/pentagram/out/shift-usage.txt", out).unwrap();
+    eprintln!(
+        "{} sprite, facing and shift seen; {shifted} bytes drawn shifted, {aligned} aligned",
+        counts.len()
+    );
+}

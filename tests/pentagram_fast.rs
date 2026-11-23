@@ -706,8 +706,12 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (DRAWING3, DRAWING3_MAP),
         (MEMORY1, MEMORY1_MAP),
         (MEMORY2, MEMORY2_MAP),
+        (MEMORY3, MEMORY3_MAP),
     ]
 }
+
+const MEMORY3: &str = "assemblies/pentagram/out/memory3 fixed.szx";
+const MEMORY3_MAP: &str = "assemblies/pentagram/out/memory3 fixed.map";
 
 const MEMORY2: &str = "assemblies/pentagram/out/memory2 fixed.szx";
 const MEMORY2_MAP: &str = "assemblies/pentagram/out/memory2 fixed.map";
@@ -1214,15 +1218,23 @@ fn every_build_draws_the_menu_the_same() {
 // does. So every type is drawn in turn every way round (flags $40, $80, $C0,
 // $00, $C0, $40), one machine for the whole run so that each sprite's state
 // carries from draw to draw as in the game, and the buffer compared with
-// stage 1's after every draw.
+// stage 1's after every draw. At x $43, a shift of 3, so the pre-shifted
+// copies (memory.py 3) are drawn too, and a copy, made the stored way up,
+// must not be used while its sprite stands the other way.
 #[test]
 fn every_sprite_draws_the_same_every_way_round() {
-    if !have(&[STAGE1, STAGE1_MAP, MEMORY2, MEMORY2_MAP, "roms/128.rom"]) {
+    for (snap, map) in [(MEMORY2, MEMORY2_MAP), (MEMORY3, MEMORY3_MAP)] {
+        every_way_round(snap, map);
+    }
+}
+
+fn every_way_round(snap: &str, map: &str) {
+    if !have(&[STAGE1, STAGE1_MAP, snap, map, "roms/128.rom"]) {
         return;
     }
     let mut runs = [
         (at_first_pass(STAGE1, STAGE1_MAP), STAGE1_MAP),
-        (at_first_pass(MEMORY2, MEMORY2_MAP), MEMORY2_MAP),
+        (at_first_pass(snap, map), map),
     ];
     let mut drawn = 0;
     for kind in 0..172u8 {
@@ -1248,7 +1260,7 @@ fn every_sprite_draws_the_same_every_way_round() {
                 .collect();
             if let Some(i) = buffers[0].iter().zip(&buffers[1]).position(|(a, b)| a != b) {
                 panic!(
-                    "type ${kind:02X} with flags ${flags:02X}: buffer byte {i} is ${:02X} and ${:02X}",
+                    "{snap}: type ${kind:02X} with flags ${flags:02X}: buffer byte {i} is ${:02X} and ${:02X}",
                     buffers[0][i], buffers[1][i]
                 );
             }
