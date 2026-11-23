@@ -497,6 +497,21 @@ fn pitches(samples: &[f32]) -> Vec<f64> {
 /// Effect `n` in `build`, from `original` at the top of a pass, until it has
 /// played and a second more: the sound as pitches every 20ms.
 fn effect_sound(original: &Spectrum, stage1: &Build, build: &Build, n: u8) -> Vec<f64> {
+    let mut p = pitches(&effect_samples(original, stage1, build, n));
+    // What is left once the sound stops, and what the DC blocker does as it
+    // settles, which reads as about 152Hz, is not the effect.
+    while p.last().is_some_and(|hz| *hz < 160.0) {
+        p.pop();
+    }
+    while p.first() == Some(&0.0) {
+        p.remove(0);
+    }
+    p
+}
+
+/// Effect `n` in `build` as the mixer put it out, until it has played and
+/// ten frames more.
+fn effect_samples(original: &Spectrum, stage1: &Build, build: &Build, n: u8) -> Vec<f32> {
     let mut spec = carried(original, stage1, build);
     spec.bus.audio.volume = 1.0;
     spec.bus.audio.tap = Some(Vec::new());
@@ -517,16 +532,7 @@ fn effect_sound(original: &Spectrum, stage1: &Build, build: &Build, n: u8) -> Ve
         }
     }
     frames(&mut spec, 10);
-    let mut p = pitches(spec.bus.audio.tap.as_ref().unwrap());
-    // What is left once the sound stops, and what the DC blocker does as it
-    // settles, which reads as about 152Hz, is not the effect.
-    while p.last().is_some_and(|hz| *hz < 160.0) {
-        p.pop();
-    }
-    while p.first() == Some(&0.0) {
-        p.remove(0);
-    }
-    p
+    spec.bus.audio.tap.take().unwrap()
 }
 
 // An effect is started from the game, between interrupts, and the interrupt
@@ -1798,4 +1804,235 @@ fn what_the_cache_does() {
             );
         }
     }
+}
+
+/// Octave bands from 40Hz up, as (low edge, high edge) in hertz.
+const BANDS: [(f64, f64); 9] = [
+    (40.0, 125.0),
+    (125.0, 250.0),
+    (250.0, 500.0),
+    (500.0, 1000.0),
+    (1000.0, 2000.0),
+    (2000.0, 4000.0),
+    (4000.0, 8000.0),
+    (8000.0, 16000.0),
+    (16000.0, 24000.0),
+];
+
+/// Where a sound's energy is: the share in each of BANDS, in per cent, and the
+/// centroid in hertz, over the stretch where it is louder than 0.01 RMS.
+fn band_shares(samples: &[f32]) -> (Vec<f64>, f64) {
+    const N: usize = 2048;
+    let loud: Vec<usize> = (0..samples.len().saturating_sub(N))
+        .step_by(N / 2)
+        .filter(|&i| {
+            let w = &samples[i..i + N];
+            (w.iter().map(|s| s * s).sum::<f32>() / N as f32).sqrt() >= 0.01
+        })
+        .collect();
+    let mut power = vec![0.0f64; N / 2];
+    for &i in &loud {
+        for (p, db) in power.iter_mut().zip(scope::spectrum(&samples[i..i + N])) {
+            *p += 10f64.powf(f64::from(db) / 10.0);
+        }
+    }
+    let bin = RATE / N as f64;
+    let total: f64 = power
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| *k as f64 * bin >= 40.0)
+        .map(|(_, p)| p)
+        .sum();
+    let shares = BANDS
+        .iter()
+        .map(|(lo, hi)| {
+            power
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| (*lo..*hi).contains(&(*k as f64 * bin)))
+                .map(|(_, p)| p)
+                .sum::<f64>()
+                * 100.0
+                / total.max(1e-30)
+        })
+        .collect();
+    let centroid = power
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| *k as f64 * bin >= 40.0)
+        .map(|(k, p)| k as f64 * bin * p)
+        .sum::<f64>()
+        / total.max(1e-30);
+    (shares, centroid)
+}
+
+/// One of the tune's drums called on its own in `build`, from a game in play,
+/// with the registers the tune gave it: D the pattern and C the length for
+/// noise_burst, B the length for drum_roll.
+fn drum_samples(
+    original: &Spectrum,
+    stage1: &Build,
+    build: &Build,
+    routine: &str,
+    (b, c, d): (u8, u8, u8),
+) -> Vec<f32> {
+    let mut spec = carried(original, stage1, build);
+    spec.bus.audio.volume = 1.0;
+    spec.bus.audio.tap = Some(Vec::new());
+    spec.bus.poke(PARK, 0x18);
+    spec.bus.poke(PARK + 1, 0xFE);
+    spec.cpu.pc = PARK;
+    // The tune plays with interrupts off on the 48K, and nothing of the AY
+    // build's interrupt is needed for a drum.
+    spec.cpu.iff1 = false;
+    spec.cpu.iff2 = false;
+    (spec.cpu.b, spec.cpu.c, spec.cpu.d) = (b, c, d);
+    call(&mut spec, build.at(routine));
+    frames(&mut spec, 3);
+    spec.bus.audio.tap.take().unwrap()
+}
+
+fn show_shares(shares: &[f64]) -> String {
+    shares
+        .iter()
+        .map(|s| format!("{s:3.0}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// The effects stretched by bytes of the ROM, and the tune's drums, must put
+// their sound where the beeper build did: the centroid of the energy within
+// a factor of two, the whole report printed either way. Pitch for pitch means
+// nothing for these, which is why every_effect_sounds_as_the_beeper_builds_did
+// compares only their length.
+//
+// The beeper's "noise" effects are a buzz whose every cycle is stretched by a
+// byte of the ROM, with the energy between about 200Hz and 2kHz. Played as a
+// tone under the AY's noise at period 16 their centroid was 2.9-3.2kHz, two
+// and a half to six times the beeper's. Tried on effects 6, 7, 9, 14, 16, 19
+// and 20: the noise at its slowest, period 31, with the tone (2.0-2.8kHz) and
+// without it (2.4-2.8kHz), and with the tone at 24 (2.4-2.7kHz). Even the
+// AY's slowest noise is a hiss. The tone alone came out at 0.5-0.8kHz
+// against the beeper's 0.5-1.2kHz.
+//
+// The drums: noise_burst's pattern $FF is noise on the beeper and was already
+// alike on the AY (8.4kHz and 8.5kHz). Its pattern $07 holds the speaker
+// still five bits in eight, 3.5kHz on the beeper, and was 8.4kHz on the AY;
+// noise period 20 measured 3.6kHz. The roll is the ROM's BEEPER falling click
+// by click, 0.36kHz with two thirds of it under 125Hz, and was the drums'
+// noise at 8.4kHz.
+//
+// Effects 8 and 15 are plain tones, which the AY build already plays as the
+// beeper did: the control, which reads alike.
+#[test]
+fn the_noisy_effects_and_the_drums_sound_where_the_beeper_builds_did() {
+    if !have(&[
+        STATES[0],
+        STAGE1_START,
+        STAGE1_BIN,
+        STAGE1_MAP,
+        AY_FREE_BIN,
+        AY_FREE_MAP,
+        "roms/48.rom",
+        "roms/128.rom",
+    ]) {
+        return;
+    }
+    let stage1 = Build::load(STAGE1_BIN, STAGE1_MAP);
+    let free = Build::load(AY_FREE_BIN, AY_FREE_MAP);
+
+    // What the menu tune hands its drums.
+    let mut drums: Vec<(&str, (u8, u8, u8))> = Vec::new();
+    {
+        let mut spec = at_the_menu(STAGE1_START);
+        let (burst, roll) = (stage1.at("noise_burst"), stage1.at("drum_roll"));
+        let end = spec.bus.total_t() + 700 * spec.bus.model.frame_t() as u64;
+        while spec.bus.total_t() < end {
+            let pc = spec.cpu.pc;
+            let regs = (spec.cpu.b, spec.cpu.c, spec.cpu.d);
+            let kind = if pc == burst {
+                Some(("noise_burst", (0, regs.1, regs.2)))
+            } else if pc == roll {
+                Some(("drum_roll", (regs.0, 0, 0)))
+            } else {
+                None
+            };
+            if let Some(k) = kind {
+                if !drums.contains(&k) {
+                    drums.push(k);
+                }
+            }
+            spec.step_instruction();
+        }
+    }
+    assert!(
+        drums.iter().any(|(r, _)| *r == "drum_roll") && drums.len() >= 3,
+        "the tune should play both patterns of noise_burst and the roll: {drums:02X?}"
+    );
+
+    let original = original_at_pass(STATES[0], &stage1);
+    let effects = stage1.at("effects");
+    let head = BANDS
+        .iter()
+        .map(|(lo, _)| {
+            format!(
+                "{:>3}",
+                if *lo < 1000.0 {
+                    format!("{lo:.0}")
+                } else {
+                    format!("{}k", lo / 1000.0)
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut report = vec![format!(
+        "{:<24} {head}   centroid",
+        "per cent of energy from"
+    )];
+    let mut wrong = Vec::new();
+    let mut compare = |name: String, want: Vec<f32>, got: Vec<f32>| {
+        let ((ws, wc), (gs, gc)) = (band_shares(&want), band_shares(&got));
+        report.push(format!(
+            "{:<24} {}   {wc:5.0}Hz",
+            format!("{name} beeper"),
+            show_shares(&ws)
+        ));
+        report.push(format!(
+            "{:<24} {}   {gc:5.0}Hz",
+            format!("{name} AY"),
+            show_shares(&gs)
+        ));
+        if !(0.5..=2.0).contains(&(gc / wc)) {
+            wrong.push(format!(
+                "{name}: {wc:.0}Hz on the beeper, {gc:.0}Hz on the AY"
+            ));
+        }
+    };
+    for n in 1..=20u8 {
+        if original.bus.peek_raw(effects + 8 * u16::from(n - 1) + 6) >= 0x80
+            && ![8, 15].contains(&n)
+        {
+            continue;
+        }
+        compare(
+            format!("effect {n}"),
+            effect_samples(&original, &stage1, &stage1, n),
+            effect_samples(&original, &stage1, &free, n),
+        );
+    }
+    for (routine, regs) in drums {
+        compare(
+            format!("{routine} {:02X?}", regs),
+            drum_samples(&original, &stage1, &stage1, routine, regs),
+            drum_samples(&original, &stage1, &free, routine, regs),
+        );
+    }
+    eprintln!("{}", report.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "the sound's centroid is out by more than a factor of two:\n{}\n{}",
+        wrong.join("\n"),
+        report.join("\n")
+    );
 }
