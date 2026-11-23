@@ -707,8 +707,12 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (MEMORY1, MEMORY1_MAP),
         (MEMORY2, MEMORY2_MAP),
         (MEMORY3, MEMORY3_MAP),
+        (PACED, PACED_MAP),
     ]
 }
+
+const PACED: &str = "assemblies/pentagram/out/paced fixed.szx";
+const PACED_MAP: &str = "assemblies/pentagram/out/paced fixed.map";
 
 const MEMORY3: &str = "assemblies/pentagram/out/memory3 fixed.szx";
 const MEMORY3_MAP: &str = "assemblies/pentagram/out/memory3 fixed.map";
@@ -1062,6 +1066,13 @@ fn interrupts_are_taken_inside_sprites() {
     let stage1 = play_by_pass(STAGE1, STAGE1_MAP, 300);
     let fast = play_by_pass(FAST, FAST_MAP, 300);
     assert_eq!(first_difference(&stage1, &fast), None, "walking");
+    // The paced build takes them before a sprite's first POP as well
+    // (paced.py), since the pace counts them: every one.
+    if have(&[PACED, PACED_MAP]) {
+        let (paced, frames) = interrupts_walking(PACED, PACED_MAP);
+        eprintln!("paced: {paced} of {frames}");
+        assert_eq!(paced, frames, "the paced build's interrupts taken");
+    }
 }
 
 // A room change is the one time the whole buffer is copied to the screen
@@ -1280,7 +1291,12 @@ fn pass_times(mut spec: Spectrum, map: &str, count: usize, walk: bool) -> Vec<(u
     let end_of_pass = address(map, "check_room_changed");
     // The slowdown is the ten bytes from slowdown_outer_loop: LD HL,$0500,
     // then DEC HL, LD A,L, OR H, JR NZ and DJNZ.
-    let outer = address(map, "slowdown_outer_loop");
+    // The paced build has no slowdown (paced.py).
+    let outer = std::fs::read_to_string(map)
+        .unwrap()
+        .lines()
+        .any(|l| l.starts_with("slowdown_outer_loop $"))
+        .then(|| address(map, "slowdown_outer_loop"));
     let (mut out, mut last, mut t0, mut slow) = (Vec::new(), None, spec.bus.total_t(), 0u64);
     while out.len() < count {
         if walk {
@@ -1292,7 +1308,7 @@ fn pass_times(mut spec: Spectrum, map: &str, count: usize, walk: bool) -> Vec<(u
         let pc = spec.cpu.pc;
         let t = spec.bus.total_t();
         spec.step_instruction();
-        if (outer..outer + 10).contains(&pc) {
+        if outer.is_some_and(|o| (o..o + 10).contains(&pc)) {
             slow += spec.bus.total_t() - t;
         }
         let n = passes(&spec);
@@ -1366,4 +1382,55 @@ fn frames_a_pass() {
             );
         }
     }
+}
+
+// The point of pacing: a pass begins on the fourth interrupt after the last
+// one ended, or at once if it took longer, so the game is no faster than four
+// frames a pass however quick the code, the user's choice and the original's
+// own speed in its light rooms. A pass after a slow one begins part way
+// through a frame, so at 1x a pass is held to more than three frames. Under
+// the CPU turbo, at four times the speed, every pass waits and takes exactly
+// four, where the unpaced build runs away. Walking and in every busy room.
+#[test]
+fn the_paced_build_holds_four_frames_a_pass() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    let frame = 70_908.0;
+    let runs = |snap: &str, map: &str, turbo: u32| -> Vec<f64> {
+        let mut all = Vec::new();
+        for f in BUSY {
+            let sna = std::fs::read(format!("assemblies/pentagram/out/busy{f}.sna")).unwrap();
+            let mut spec = busy_machine(&sna, snap, map);
+            spec.bus.turbo = turbo;
+            all.extend(pass_times(spec, map, 60, false).into_iter().skip(2));
+        }
+        let mut spec = machine(snap);
+        start_a_game(&mut spec);
+        spec.bus.turbo = turbo;
+        all.extend(pass_times(spec, map, 60, true).into_iter().skip(2));
+        all.into_iter().map(|(t, _)| t as f64 / frame).collect()
+    };
+    let at_1x = runs(PACED, PACED_MAP, 1);
+    let quickest = at_1x.iter().copied().fold(f64::MAX, f64::min);
+    assert!(quickest > 3.0, "a pass took {quickest:.2} frames at 1x");
+    let at_4x = runs(PACED, PACED_MAP, 4);
+    for (i, f) in at_4x.iter().enumerate() {
+        assert!(
+            (f - 4.0).abs() < 0.05,
+            "pass {i} took {f:.2} frames at 4x: {at_4x:.2?}"
+        );
+    }
+    let unpaced = runs(MEMORY3, MEMORY3_MAP, 4);
+    let median = {
+        let mut v = unpaced.clone();
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    eprintln!("paced: quickest {quickest:.2} at 1x; every pass 4.00 at 4x; unpaced at 4x, median {median:.2}");
+    assert!(
+        median < 2.0,
+        "the unpaced build at 4x has a median of {median:.2} frames a pass"
+    );
 }
