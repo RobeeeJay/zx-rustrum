@@ -1273,3 +1273,97 @@ fn every_way_round(snap: &str, map: &str) {
         "only {drawn} of 1,032 draws put anything in the buffer"
     );
 }
+
+/// Each pass's T-states, and how many of them were the original's slowdown
+/// (slowdown_outer_loop and slowdown_inner_loop), from `spec`.
+fn pass_times(mut spec: Spectrum, map: &str, count: usize, walk: bool) -> Vec<(u64, u64)> {
+    let end_of_pass = address(map, "check_room_changed");
+    // The slowdown is the ten bytes from slowdown_outer_loop: LD HL,$0500,
+    // then DEC HL, LD A,L, OR H, JR NZ and DJNZ.
+    let outer = address(map, "slowdown_outer_loop");
+    let (mut out, mut last, mut t0, mut slow) = (Vec::new(), None, spec.bus.total_t(), 0u64);
+    while out.len() < count {
+        if walk {
+            let walking = WALK[out.len() / 30 % WALK.len()];
+            for (row, bit) in WALK {
+                key(&mut spec, row, bit, (row, bit) == walking);
+            }
+        }
+        let pc = spec.cpu.pc;
+        let t = spec.bus.total_t();
+        spec.step_instruction();
+        if (outer..outer + 10).contains(&pc) {
+            slow += spec.bus.total_t() - t;
+        }
+        let n = passes(&spec);
+        if spec.cpu.pc == end_of_pass && last != Some(n) {
+            if last.is_some() {
+                out.push((spec.bus.total_t() - t0, slow));
+            }
+            last = Some(n);
+            t0 = spec.bus.total_t();
+            slow = 0;
+        }
+    }
+    out
+}
+
+// How long a pass takes, for choosing the pace (stage 5): quickest, median,
+// 95% and slowest, in 128K frames, over 300 passes in each busy room standing
+// still and 300 walking from the start of a game, as each build runs and
+// with the original's slowdown taken out (the work alone, which is what a
+// pace replaces). A measure, run by hand:
+// cargo test --release --test pentagram_fast frames_a_pass -- --ignored --nocapture
+#[test]
+#[ignore = "a measure, not a check"]
+fn frames_a_pass() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    let frame = 70_908.0;
+    let spread = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v[((v.len() - 1) as f64 * q) as usize];
+        format!(
+            "{:5.2} {:5.2} {:5.2} {:5.2}",
+            v[0],
+            at(0.5),
+            at(0.95),
+            v[v.len() - 1]
+        )
+    };
+    eprintln!(
+        "{:<40} {:<24}   work alone",
+        "", "as it runs: quick median 95% slowest"
+    );
+    for (snap, map) in [
+        (STAGE1, STAGE1_MAP),
+        (DRAWING3, DRAWING3_MAP),
+        (MEMORY3, MEMORY3_MAP),
+    ] {
+        let mut rows = Vec::new();
+        for f in BUSY {
+            let sna = std::fs::read(format!("assemblies/pentagram/out/busy{f}.sna")).unwrap();
+            rows.push((
+                format!("room at {f}"),
+                pass_times(busy_machine(&sna, snap, map), map, 300, false),
+            ));
+        }
+        let mut spec = machine(snap);
+        start_a_game(&mut spec);
+        rows.push(("walking".to_string(), pass_times(spec, map, 300, true)));
+        let all: Vec<(u64, u64)> = rows.iter().flat_map(|(_, v)| v.clone()).collect();
+        rows.push(("all".to_string(), all));
+        for (what, v) in rows {
+            let runs: Vec<f64> = v.iter().map(|(t, _)| *t as f64 / frame).collect();
+            let work: Vec<f64> = v.iter().map(|(t, s)| (t - s) as f64 / frame).collect();
+            eprintln!(
+                "{:<40} {}   {}",
+                format!("{} {what}", snap.rsplit('/').next().unwrap()),
+                spread(runs),
+                spread(work)
+            );
+        }
+    }
+}
