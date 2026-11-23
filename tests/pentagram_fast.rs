@@ -154,11 +154,9 @@ fn comparable(spec: &Spectrum, map: &str) -> Vec<u8> {
     }
     // $A73E is where the main loop saves SP, and the stack moves (small.py
     // step 1): compared as how far below the stack's top it is.
-    for at in [0xA73Eu16] {
-        let i = 0x1B00 + usize::from(at - STATE.start);
-        let word = stack_top(map).wrapping_sub(u16::from_le_bytes([state[i], state[i + 1]]));
-        state[i..i + 2].copy_from_slice(&word.to_le_bytes());
-    }
+    let i = 0x1B00 + usize::from(0xA73E - STATE.start);
+    let word = stack_top(map).wrapping_sub(u16::from_le_bytes([state[i], state[i + 1]]));
+    state[i..i + 2].copy_from_slice(&word.to_le_bytes());
     state
 }
 
