@@ -130,6 +130,16 @@ fn comparable(spec: &Spectrum, map: &str) -> Vec<u8> {
         let word = u16::from_le_bytes([state[i], state[i + 1]]).wrapping_sub(list);
         state[i..i + 2].copy_from_slice(&word.to_le_bytes());
     }
+    // A record's +$10 may point into the object store, which is in the code
+    // area and moves (a carryable thing's place in the store, set when a room
+    // is built): compared as an offset into it.
+    for r in 0..54usize {
+        let i = 0x1B00 + usize::from(0xA76F - STATE.start) + r * 32 + 0x10;
+        let word = u16::from_le_bytes([state[i], state[i + 1]]);
+        if (store..store + 18 * 16).contains(&word) {
+            state[i..i + 2].copy_from_slice(&(word - store).to_le_bytes());
+        }
+    }
     // $A73E is where the main loop saves SP and $A717 where the sprite drawer
     // does, and the stack moves (small.py step 1): compared as how far below
     // the stack's top they are.
@@ -594,6 +604,20 @@ fn busy_machine(sna: &[u8], snap: &str, map: &str) -> Spectrum {
     for i in 0..18 * 16 {
         spec.bus.poke(store + i, at(0xD432 + i));
     }
+    // A record filled from the store keeps its entry's address at +$10. The
+    // original's store is at $D432; each build's is wherever its map says.
+    // Carried raw, these named the original's store in every build, which
+    // nothing standing still follows, so it went unseen until a room change
+    // put things back.
+    for r in 0..54u16 {
+        let p = 0xA76F + r * 32 + 0x10;
+        let word = u16::from_le_bytes([at(p), at(p + 1)]);
+        if (0xD432..0xD432 + 18 * 16).contains(&word) {
+            let moved = word - 0xD432 + store;
+            spec.bus.poke(p, moved as u8);
+            spec.bus.poke(p + 1, (moved >> 8) as u8);
+        }
+    }
     let kinds = u16::from_le_bytes([at(0xA73A), at(0xA73B)])
         .wrapping_sub(0x5E07)
         .wrapping_add(room_data(map));
@@ -650,8 +674,12 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (FAST_BOTH, FAST_BOTH_MAP),
         (FAST, FAST_MAP),
         (DRAWING1, DRAWING1_MAP),
+        (DRAWING2, DRAWING2_MAP),
     ]
 }
+
+const DRAWING2: &str = "assemblies/pentagram/out/drawing2 fixed.szx";
+const DRAWING2_MAP: &str = "assemblies/pentagram/out/drawing2 fixed.map";
 
 const DRAWING1: &str = "assemblies/pentagram/out/drawing1 fixed.szx";
 const DRAWING1_MAP: &str = "assemblies/pentagram/out/drawing1 fixed.map";
@@ -970,4 +998,60 @@ fn interrupts_are_taken_inside_sprites() {
     let stage1 = play_by_pass(STAGE1, STAGE1_MAP, 300);
     let fast = play_by_pass(FAST, FAST_MAP, 300);
     assert_eq!(first_difference(&stage1, &fast), None, "walking");
+}
+
+// A room change is the one time the whole buffer is copied to the screen
+// (draw_title_picture), and the drawing changes clip sprites to what is
+// redrawn, leaving the rest of the buffer as it was: exact only because the
+// change clears the whole buffer and draws every object unclipped first.
+// Walking from the start never leaves the first room, and walking from the
+// busy rooms only dies, so each build plays five passes in room 80, is sent
+// through the game's own build_room into each of the first twenty rooms of
+// the list, and plays 20 passes there against stage 1.
+#[test]
+fn every_build_draws_a_new_room_the_same() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    let sna = std::fs::read("assemblies/pentagram/out/busy40000.sna").unwrap();
+    let start = busy_machine(&sna, STAGE1, STAGE1_MAP);
+    let (mut at, end) = (
+        address(STAGE1_MAP, "room_list"),
+        address(STAGE1_MAP, "background_pieces"),
+    );
+    let mut rooms = Vec::new();
+    while at < end && rooms.len() < 20 {
+        rooms.push(start.bus.peek_raw(at));
+        at += 1 + u16::from(start.bus.peek_raw(at + 1));
+    }
+    // Five ordinary passes first: a build that clips sprites has its clipping
+    // switched on by then, and the room change has to switch it off. Sent
+    // straight from a fresh machine, the clipping had never been on, and a
+    // build that never switched it off drew every room the same.
+    let into = |room: u8, snap: &str, map: &str| {
+        let mut spec = busy_machine(&sna, snap, map);
+        let end_of_pass = address(map, "check_room_changed");
+        let (mut seen, mut last) = (0, Some(passes(&spec)));
+        while seen < 5 {
+            spec.step_instruction();
+            let n = passes(&spec);
+            if spec.cpu.pc == end_of_pass && last != Some(n) {
+                last = Some(n);
+                seen += 1;
+            }
+        }
+        spec.cpu.sp = stack_top(map);
+        spec.bus.poke(0xA76F + 8, room);
+        spec.cpu.pc = address(map, "build_room");
+        play_still(spec, map, 20)
+    };
+    for &room in &rooms {
+        let want = into(room, STAGE1, STAGE1_MAP);
+        for (snap, map) in builds().into_iter().skip(1) {
+            if let Some(what) = first_difference(&want, &into(room, snap, map)) {
+                panic!("room {room}, {snap} against stage 1: {what}");
+            }
+        }
+    }
 }
