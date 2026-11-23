@@ -552,3 +552,256 @@ fn the_menu_tune_is_the_beeper_builds_note_for_note() {
     }
     eprintln!("{} notes the same", notes.len());
 }
+
+/// The busy rooms (busy_states.py): the original at check_room_changed after
+/// frames 40,000 (room 80), 103,000 (room 69) and 69,000 (room 2), with 40 to
+/// 44 records in use.
+const BUSY: [u32; 3] = [40_000, 103_000, 69_000];
+
+/// A build with the game's state from `sna` (the original at
+/// check_room_changed in a busy room) carried into it: the screen, the
+/// variables and records, the drawing buffer, and the object store, wherever
+/// the build's map puts it. The pointer into the room data follows the data;
+/// the three into the changed-objects list are put at its start, as
+/// draw_frame and the drawing order set them before reading. Started at
+/// check_room_changed with the stack at its top (main_loop is the top level),
+/// and the AY's interrupt where the build has one.
+fn busy_machine(sna: &[u8], snap: &str, map: &str) -> Spectrum {
+    let at = |a: u16| sna[27 + usize::from(a) - 0x4000];
+    let mut spec = machine(snap);
+    for a in (0x4000..0x5B00).chain(STATE).chain(0xD88F..0xF08F) {
+        spec.bus.poke(a, at(a));
+    }
+    let store = address(map, "object_store");
+    for i in 0..18 * 16 {
+        spec.bus.poke(store + i, at(0xD432 + i));
+    }
+    let kinds = u16::from_le_bytes([at(0xA73A), at(0xA73B)])
+        .wrapping_sub(0x5E07)
+        .wrapping_add(room_data(map));
+    spec.bus.poke(0xA73A, kinds as u8);
+    spec.bus.poke(0xA73B, (kinds >> 8) as u8);
+    let list = address(map, "l_B55A");
+    for p in [0xA712u16, 0xA719, 0xA71B] {
+        spec.bus.poke(p, list as u8);
+        spec.bus.poke(p + 1, (list >> 8) as u8);
+    }
+    spec.cpu.pc = address(map, "check_room_changed");
+    spec.cpu.sp = 0x5E00;
+    let ay = std::fs::read_to_string(map)
+        .unwrap()
+        .contains("\nay_vectors $");
+    if ay {
+        spec.cpu.i = (address(map, "ay_vectors") >> 8) as u8;
+        spec.cpu.im = 2;
+    }
+    spec.cpu.iff1 = ay;
+    spec.cpu.iff2 = ay;
+    spec
+}
+
+/// What the game is at the end of each of `count` passes, keys left alone.
+fn play_still(mut spec: Spectrum, map: &str, count: usize) -> Vec<Vec<u8>> {
+    let end_of_pass = address(map, "check_room_changed");
+    let (mut out, mut last, mut steps) = (Vec::new(), None, 0u64);
+    while out.len() < count {
+        spec.step_instruction();
+        steps += 1;
+        assert!(steps < 2_000_000_000, "the game stopped making passes");
+        let n = passes(&spec);
+        if spec.cpu.pc == end_of_pass && last != Some(n) {
+            last = Some(n);
+            out.push(comparable(&spec, map));
+        }
+    }
+    out
+}
+
+/// Every build so far, the test variants.
+fn builds() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (STAGE1, STAGE1_MAP),
+        (BANKED, BANKED_MAP),
+        (AY_FREE, AY_FREE_MAP),
+    ]
+}
+
+fn busy_files() -> Vec<String> {
+    let mut need: Vec<String> = BUSY
+        .iter()
+        .map(|f| format!("assemblies/pentagram/out/busy{f}.sna"))
+        .collect();
+    need.extend(
+        builds()
+            .iter()
+            .flat_map(|(s, m)| [s.to_string(), m.to_string()]),
+    );
+    need.push("roms/128.rom".into());
+    need
+}
+
+// Walking from the start never leaves the first room. The three busiest rooms
+// of the recording have 40 to 44 records in use, the drawing order and the
+// copying at their busiest, and every build has to play the same game in each
+// as stage 1 does.
+#[test]
+fn every_build_plays_the_same_game_in_busy_rooms() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    let mut changed = 0;
+    for frame in BUSY {
+        let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
+        let runs: Vec<Vec<Vec<u8>>> = builds()
+            .iter()
+            .map(|(s, m)| play_still(busy_machine(&sna, s, m), m, 120))
+            .collect();
+        for (i, run) in runs.iter().enumerate().skip(1) {
+            if let Some(what) = first_difference(&runs[0], run) {
+                panic!(
+                    "from frame {frame}, {} against stage 1: {what}",
+                    builds()[i].0
+                );
+            }
+        }
+        // Busy, and alive: the records in use, and the game moving on.
+        let records = 0x1B00 + usize::from(0xA7AF - STATE.start);
+        let used = |p: &Vec<u8>| (0..52usize).filter(|o| p[records + o * 32] != 0).count();
+        let (first, last) = (&runs[0][0], &runs[0][119]);
+        assert!(
+            used(first) >= 40,
+            "from frame {frame}: only {} records in use",
+            used(first)
+        );
+        changed += (records..records + 52 * 32)
+            .filter(|i| first[*i] != last[*i])
+            .count();
+    }
+    assert!(
+        changed > 60,
+        "{changed} bytes of the records changed in all three rooms"
+    );
+}
+
+// How fast each build is: passes of the main loop in 1,000 frames (more is
+// faster), standing still in each busy room. A measure, run by hand:
+// cargo test --release --test pentagram_fast how_fast -- --ignored --nocapture
+#[test]
+#[ignore = "a measure, not a check"]
+fn how_fast_each_build_is() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    for (snap, map) in builds() {
+        let counts: Vec<u16> = BUSY
+            .iter()
+            .map(|frame| {
+                let sna =
+                    std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
+                let mut spec = busy_machine(&sna, snap, map);
+                let before = passes(&spec);
+                let t = spec.bus.model.frame_t();
+                for _ in 0..1_000 {
+                    spec.run(t);
+                }
+                passes(&spec).wrapping_sub(before)
+            })
+            .collect();
+        eprintln!("{snap}: {counts:?}");
+    }
+}
+
+/// Labels by address, for charging time to the routine it was spent in:
+/// the main image's only, sprites left out (a label in a bank shares
+/// addresses with fixed code).
+fn routine_names(map: &str) -> Vec<(u16, String)> {
+    let mut v: Vec<(u16, String)> = std::fs::read_to_string(map)
+        .unwrap()
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (n, a) = (f.next()?, f.next()?);
+            if f.next().is_some() || n.starts_with("s_") {
+                return None;
+            }
+            Some((u16::from_str_radix(&a[1..], 16).ok()?, n.to_string()))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+// Where a build's time goes, standing still for 100 passes in each busy room:
+// every instruction's T-states charged to the label it ran under, busiest
+// first, and the T-states lost to contention by page. Written to
+// assemblies/pentagram/out/profile.txt. Run by hand before choosing what to
+// make cheaper:
+// cargo test --release --test pentagram_fast profile -- --ignored --nocapture
+#[test]
+#[ignore = "a measure, not a check"]
+fn profile_the_ay_build() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    let (snap, map) = (AY_FREE, AY_FREE_MAP);
+    let names = routine_names(map);
+    let mut spent: std::collections::HashMap<String, u64> = Default::default();
+    let mut stalls = [0u64; 256];
+    let mut total = 0u64;
+    for frame in BUSY {
+        let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
+        let mut spec = busy_machine(&sna, snap, map);
+        spec.bus.stalls = Some(Box::new([0; 256]));
+        let end_of_pass = address(map, "check_room_changed");
+        let (mut passes_seen, mut last) = (0, None);
+        while passes_seen < 100 {
+            let pc = spec.cpu.pc;
+            let t = spec.bus.total_t();
+            spec.step_instruction();
+            let dt = spec.bus.total_t() - t;
+            total += dt;
+            let i = names.partition_point(|(a, _)| *a <= pc);
+            let name = if i == 0 || pc >= 0xC000 && spec.bus.page_reg & 7 != 0 {
+                format!("${pc:04X} (bank {})", spec.bus.page_reg & 7)
+            } else {
+                names[i - 1].1.clone()
+            };
+            *spent.entry(name).or_default() += dt;
+            let n = passes(&spec);
+            if spec.cpu.pc == end_of_pass && last != Some(n) {
+                last = Some(n);
+                passes_seen += 1;
+            }
+        }
+        for (s, x) in stalls
+            .iter_mut()
+            .zip(spec.bus.stalls.as_ref().unwrap().iter())
+        {
+            *s += x;
+        }
+    }
+    let mut rows: Vec<_> = spent.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut out = format!("{total} T-states over 300 passes\n");
+    for (name, t) in rows.iter().take(45) {
+        out += &format!("{:5.1}%  {name}\n", *t as f64 * 100.0 / total as f64);
+    }
+    let lost: u64 = stalls.iter().sum();
+    out += &format!(
+        "contention: {:.1}% of the time; by page:\n",
+        lost as f64 * 100.0 / total as f64
+    );
+    let mut pages: Vec<_> = stalls.iter().enumerate().filter(|(_, s)| **s > 0).collect();
+    pages.sort_by(|a, b| b.1.cmp(a.1));
+    for (page, s) in pages.iter().take(10) {
+        out += &format!(
+            "  ${page:02X}xx {:.2}%\n",
+            **s as f64 * 100.0 / total as f64
+        );
+    }
+    std::fs::write("assemblies/pentagram/out/profile.txt", &out).unwrap();
+    eprint!("{out}");
+}

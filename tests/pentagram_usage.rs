@@ -10,6 +10,11 @@ use zx_rustrum::machine::{Model, Playback, Spectrum, Stop};
 use zx_rustrum::tracker::Tracker;
 
 const RECORDING: &str = "recordings/Pentagram.rzx";
+
+thread_local! {
+    /// Whether replay turns the observer on, which costs a branch an access.
+    static OBSERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 const OUT: &str = "assemblies/pentagram/out";
 
 fn inputs_present() -> bool {
@@ -38,6 +43,7 @@ fn replay_from(
     }
     spec.bus.playback = Some(Playback::default());
     spec.bus.tracker = Tracker::new();
+    spec.bus.observer.enabled = OBSERVE.with(|o| o.get());
     let mut carry = 0;
     for frame in 0..recording.len() {
         if let Some(snapshot) = recording.snapshot_before(frame) {
@@ -183,4 +189,96 @@ fn the_moved_builds_play_the_recording_as_the_original_does() {
             moved.len()
         );
     }
+}
+
+// The room bank (stage 6's first step, done first since the game has no room
+// for the AY) moves what is only read to build a room into bank 3. So it
+// needs who reads the room data, $5E07-$6DD6 (the room sizes, the room list
+// and the background pieces), and what of it is written in play. Written to
+// assemblies/pentagram/out/room-readers.txt.
+#[test]
+#[ignore]
+fn who_reads_the_room_data() {
+    if !inputs_present() {
+        eprintln!("no recording or ROM; skipping");
+        return;
+    }
+    let map = std::fs::read_to_string("assemblies/pentagram/out/original.map").unwrap();
+    let mut names: Vec<(u16, String)> = map
+        .lines()
+        .filter_map(|l| {
+            let (n, a) = l.split_once(" $")?;
+            Some((
+                u16::from_str_radix(a.split_whitespace().next()?, 16).ok()?,
+                n.to_string(),
+            ))
+        })
+        .collect();
+    names.sort();
+    let name = |a: u16| {
+        let i = names.partition_point(|(x, _)| *x <= a);
+        if i == 0 {
+            format!("${a:04X}")
+        } else {
+            let (x, n) = &names[i - 1];
+            if *x == a {
+                n.clone()
+            } else {
+                format!("{n}+{}", a - x)
+            }
+        }
+    };
+    OBSERVE.with(|o| o.set(true));
+    let (spec, frames) = replay_from(None, &mut |_, _| {});
+    OBSERVE.with(|o| o.set(false));
+    let mut out = format!("{frames} frames\nreaders of each page:\n");
+    for page in 0x5Eu8..=0x6D {
+        let who: Vec<String> = spec
+            .bus
+            .observer
+            .readers_of(page)
+            .into_iter()
+            .map(name)
+            .collect();
+        out.push_str(&format!("  ${page:02X}xx {}\n", who.join(", ")));
+    }
+    out.push_str("written in play:\n");
+    let t = &spec.bus.tracker;
+    for a in 0x5E07u16..0x6DD7 {
+        if t.write_count[spec.bus.phys_index(a)] > 0 {
+            out.push_str(&format!("  {}\n", name(a)));
+        }
+    }
+    std::fs::write("assemblies/pentagram/out/room-readers.txt", &out).unwrap();
+    eprint!("{out}");
+}
+
+// The speed of every build is measured standing in the busiest rooms of the
+// recording, since walking from the start never leaves the first. Every
+// 1,000 frames: the room Sabreman is in and how many of the 48 room records,
+// two creatures and two bolts are in use. Written to
+// assemblies/pentagram/out/busy.txt, busiest first.
+#[test]
+#[ignore]
+fn which_rooms_are_busiest() {
+    if !inputs_present() {
+        eprintln!("no recording or ROM; skipping");
+        return;
+    }
+    let mut seen: Vec<(usize, u8, usize)> = Vec::new();
+    replay_from(None, &mut |s, f| {
+        if f % 1000 == 0 {
+            let used = (0..52u16)
+                .filter(|i| s.bus.peek_raw(0xA7AF + i * 32) != 0)
+                .count();
+            seen.push((used, s.bus.peek_raw(0xA76F + 8), f));
+        }
+    });
+    seen.sort_by(|a, b| b.cmp(a));
+    let text: String = seen
+        .iter()
+        .map(|(n, room, f)| format!("frame {f}: room {room}, {n} records in use\n"))
+        .collect();
+    std::fs::write("assemblies/pentagram/out/busy.txt", &text).unwrap();
+    eprint!("{}", text.lines().take(15).collect::<Vec<_>>().join("\n"));
 }
