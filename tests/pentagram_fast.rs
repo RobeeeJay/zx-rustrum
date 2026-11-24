@@ -711,11 +711,14 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (MEMORY3, MEMORY3_MAP),
         (PACED, PACED_MAP),
         (ORDER, ORDER_MAP),
+        (PILE, PILE_MAP),
     ]
 }
 
 const ORDER: &str = "assemblies/pentagram/out/order fixed.szx";
 const ORDER_MAP: &str = "assemblies/pentagram/out/order fixed.map";
+const PILE: &str = "assemblies/pentagram/out/pile fixed.szx";
+const PILE_MAP: &str = "assemblies/pentagram/out/pile fixed.map";
 
 const PACED: &str = "assemblies/pentagram/out/paced fixed.szx";
 const PACED_MAP: &str = "assemblies/pentagram/out/paced fixed.map";
@@ -973,6 +976,7 @@ fn the_stack_stays_in_its_room() {
         (DRAWING3, DRAWING3_MAP),
         (MEMORY3, MEMORY3_MAP),
         (ORDER, ORDER_MAP),
+        (PILE, PILE_MAP),
     ] {
         stack_room(snap, map);
     }
@@ -1170,9 +1174,16 @@ fn drawn_in_order(sna: &[u8], snap: &str, map: &str, count: usize) -> Vec<Vec<u1
         .lines()
         .any(|l| l.starts_with("ay_int_return $"))
         .then(|| address(map, "ay_int_return"));
+    // An object of the still pile kept as a picture (pile.py) is not drawn,
+    // but it is in the order where drawing it would have been.
+    let kept = std::fs::read_to_string(map)
+        .unwrap()
+        .lines()
+        .any(|l| l.starts_with("pile_skip_one $"))
+        .then(|| address(map, "pile_skip_one"));
     let mut before = 0u16;
     while out.len() < count {
-        if spec.cpu.pc == draw && Some(before) != back {
+        if (spec.cpu.pc == draw && Some(before) != back) || Some(spec.cpu.pc) == kept {
             pass.push(spec.cpu.ix);
         }
         before = spec.cpu.pc;
@@ -1201,7 +1212,11 @@ fn every_pile_is_drawn_in_the_same_order() {
     for frame in BUSY {
         let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
         let want = drawn_in_order(&sna, STAGE1, STAGE1_MAP, 60);
-        for (snap, map) in [(DRAWING3, DRAWING3_MAP), (ORDER, ORDER_MAP)] {
+        for (snap, map) in [
+            (DRAWING3, DRAWING3_MAP),
+            (ORDER, ORDER_MAP),
+            (PILE, PILE_MAP),
+        ] {
             let got = drawn_in_order(&sna, snap, map, 60);
             for (pass, (w, g)) in want.iter().zip(&got).enumerate() {
                 assert_eq!(
@@ -1639,4 +1654,240 @@ fn a_reused_order_is_the_order_the_full_run_draws() {
         "only {reused} of {tried} moved passes reused an order: too few to test"
     );
     eprintln!("{reused} of {tried} moved passes reused an order");
+}
+
+/// Sprite `kind` turned upside down in bank 0 and in bank 4, as the game
+/// turns one, by running its own `sprite_for` on a made-up record whose
+/// facing is the other way from each header's. Interrupts are held off and
+/// everything but memory is put back.
+fn turn_sprite(spec: &mut Spectrum, map: &str, kind: u8) {
+    let (sprite_for, record, back) = (address(map, "sprite_for"), 0x9700u16, 0x5800u16);
+    let (cpu, paging) = (spec.cpu.clone(), spec.bus.page_reg);
+    for bank in [0usize, 4] {
+        let header_at = u16::from_le_bytes([
+            spec.bus.bank_byte(0, u16::from(kind) * 2),
+            spec.bus.bank_byte(0, u16::from(kind) * 2 + 1),
+        ]);
+        let header = spec.bus.bank_byte(bank, header_at & 0x3FFF);
+        if header == 0 {
+            return;
+        }
+        // Bit 6 against bank 0's header picks the bank; bit 7 the other way
+        // from this bank's turns it.
+        let bank0 = spec.bus.bank_byte(0, header_at & 0x3FFF);
+        let mirror = if bank == 4 {
+            !bank0 & 0x40
+        } else {
+            bank0 & 0x40
+        };
+        spec.bus.poke(record, kind);
+        spec.bus.poke(record + 7, mirror | (!header & 0x80));
+        spec.cpu.ix = record;
+        spec.cpu.iff1 = false;
+        spec.cpu.iff2 = false;
+        spec.cpu.sp = cpu.sp - 2;
+        spec.bus.poke(spec.cpu.sp, back as u8);
+        spec.bus.poke(spec.cpu.sp + 1, (back >> 8) as u8);
+        spec.cpu.pc = sprite_for;
+        for _ in 0..200_000 {
+            if spec.cpu.pc == back {
+                break;
+            }
+            spec.step_instruction();
+        }
+        assert_eq!(spec.cpu.pc, back, "sprite_for did not come back");
+        assert_eq!(
+            spec.bus.bank_byte(bank, header_at & 0x3FFF),
+            header ^ 0x80,
+            "sprite {kind} in bank {bank} was not turned"
+        );
+    }
+    spec.cpu = cpu;
+    spec.bus.write_paging(paging);
+}
+
+/// `spec` run to the end of its next pass, with object `change.0` made kind
+/// `change.1` as `order_replay` is reached, if it is: whether `skip` ran.
+fn pass_changing_kind(
+    spec: &mut Spectrum,
+    map: &str,
+    change: Option<(u16, u8)>,
+    skip: Option<u16>,
+) -> bool {
+    let (end, replay, table) = (
+        address(map, "check_room_changed"),
+        address(map, "order_replay"),
+        address(map, "object_table") & 0xFF00,
+    );
+    let start = passes(spec);
+    let mut ran = false;
+    for _ in 0..5_000_000 {
+        if spec.cpu.pc == replay {
+            if let Some((o, kind)) = change {
+                let r = u16::from_le_bytes([
+                    spec.bus.peek_raw(table + o),
+                    spec.bus.peek_raw(table + (o | 0x80)),
+                ]);
+                spec.bus.poke(r, kind);
+            }
+        }
+        ran |= Some(spec.cpu.pc) == skip;
+        spec.step_instruction();
+        if spec.cpu.pc == end && passes(spec) != start {
+            return ran;
+        }
+    }
+    panic!(
+        "no end of a pass in 5,000,000 instructions; PC ${:04X}",
+        spec.cpu.pc
+    );
+}
+
+// The still pile kept as a picture (pile.py) has to show what drawing it
+// would have shown, and leave the records and the sprites as drawing would.
+// The recorded passes never reach most of what could go wrong: what is in
+// the buffer outside the places, an object that changes without moving, a
+// sprite turned the other way between passes. So the pile build and the
+// order build run side by side from each busy room, and before every pass
+// the buffer is filled with rubbish in both: what the order build shows
+// cannot depend on it, since every place is cleared before it is drawn.
+// Every fourth pass one field drawing reads of an object in the pile is
+// changed in both, and the sprite of another is turned upside down by the
+// game's own sprite_for, which drawing that object turns back. (Turning the
+// header's bit alone made a sprite the game never could, and the two builds
+// then drew it differently for that reason.) After
+// every pass the two must have the same screen, the same variables and
+// records, and the same sprites in banks 0 and 4.
+#[test]
+fn the_kept_pile_shows_and_leaves_what_drawing_would() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    let (list, table) = (
+        address(PILE_MAP, "l_B55A"),
+        address(PILE_MAP, "object_table") & 0xFF00,
+    );
+    assert_eq!(
+        (list, table),
+        (
+            address(ORDER_MAP, "l_B55A"),
+            address(ORDER_MAP, "object_table") & 0xFF00
+        ),
+        "the list and the object table have moved between the builds"
+    );
+    let skip = address(PILE_MAP, "pile_skip");
+    let mut seed = 0x9E37_79B9u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed >> 8
+    };
+    let mut used = 0;
+    for frame in BUSY {
+        let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
+        let mut pile = busy_machine(&sna, PILE, PILE_MAP);
+        let mut order = busy_machine(&sna, ORDER, ORDER_MAP);
+        let (mut last_kept, mut changes) = (false, 0);
+        for pass in 0..40 {
+            for a in 0x8000..0x9800u16 {
+                let b = next() as u8;
+                pile.bus.poke(a, b);
+                order.bus.poke(a, b);
+            }
+            // The objects of the kept part, if there is one: a change anywhere
+            // else is drawn as it always was.
+            let count = pile.bus.peek_raw(address(PILE_MAP, "pile_count"));
+            let kept_at = address(PILE_MAP, "pile_list") - 0xC000;
+            let objects: Vec<u16> = if count > 1 {
+                (0..u16::from(count))
+                    .map(|i| u16::from(pile.bus.bank_byte(3, kept_at + i)) + 1)
+                    .collect()
+            } else {
+                (0..64u16)
+                    .map(|i| pile.bus.peek_raw(list + i))
+                    .take_while(|b| *b != 0xFF)
+                    .map(|b| u16::from(b & 0x7F) + 1)
+                    .collect()
+            };
+            if pass % 4 == 3 && objects.len() > 1 {
+                let record = |s: &Spectrum, o: u16| {
+                    u16::from_le_bytes([
+                        s.bus.peek_raw(table + o),
+                        s.bus.peek_raw(table + (o | 0x80)),
+                    ])
+                };
+                let one = record(&pile, objects[next() as usize % objects.len()]);
+                let other = record(&pile, objects[next() as usize % objects.len()]);
+                let (at, to) = match next() % 4 {
+                    // Another listed object's type: a sprite that exists.
+                    0 => (one, pile.bus.peek_raw(other)),
+                    1 => (one + 7, pile.bus.peek_raw(one + 7) ^ 0x80),
+                    2 => (one + 1, pile.bus.peek_raw(one + 1).wrapping_add(1)),
+                    _ => (one + 0x12, pile.bus.peek_raw(one + 0x12).wrapping_add(1)),
+                };
+                pile.bus.poke(at, to);
+                order.bus.poke(at, to);
+                let kind = pile.bus.peek_raw(other);
+                turn_sprite(&mut pile, PILE_MAP, kind);
+                turn_sprite(&mut order, ORDER_MAP, kind);
+            }
+            // After a pass that used the band, three times a room, one kept
+            // object made another kind just as
+            // its order is reused, after the game has run its handler: only
+            // the type says so, as with room 2's object that changes its
+            // sprite every pass. (Made before the pass, the handler changed
+            // other fields too, and those gave it away.)
+            let kinds: Vec<u8> = objects
+                .iter()
+                .map(|o| {
+                    let r = u16::from_le_bytes([
+                        pile.bus.peek_raw(table + o),
+                        pile.bus.peek_raw(table + (o | 0x80)),
+                    ]);
+                    pile.bus.peek_raw(r)
+                })
+                .filter(|k| *k > 1)
+                .collect();
+            let change = (last_kept && changes < 3 && kinds.len() > 1).then(|| {
+                changes += 1;
+                let o = objects[next() as usize % objects.len()];
+                (o, kinds[next() as usize % kinds.len()])
+            });
+            let kept = pass_changing_kind(&mut pile, PILE_MAP, change, Some(skip));
+            pass_changing_kind(&mut order, ORDER_MAP, change, None);
+            used += usize::from(kept);
+            last_kept = kept;
+            let what = format!("from frame {frame}, pass {pass}, the pile kept: {kept}");
+            let differs = |name: &str, a: Vec<u8>, b: Vec<u8>| {
+                if let Some(i) = a.iter().zip(&b).position(|(x, y)| x != y) {
+                    panic!(
+                        "{what}: {name} byte {i:#06X} is ${:02X} with the pile and ${:02X} without",
+                        a[i], b[i]
+                    );
+                }
+            };
+            let range = |s: &Spectrum, r: std::ops::Range<u16>| {
+                r.map(|a| s.bus.peek_raw(a)).collect::<Vec<u8>>()
+            };
+            differs(
+                "the screen",
+                range(&pile, 0x4000..0x5800),
+                range(&order, 0x4000..0x5800),
+            );
+            differs(
+                "the variables and records",
+                range(&pile, 0xA709..0xAE2F),
+                range(&order, 0xA709..0xAE2F),
+            );
+            for bank in [0usize, 4] {
+                let b = |s: &Spectrum| s.bus.ram[bank * 0x4000..(bank + 1) * 0x4000].to_vec();
+                differs(&format!("bank {bank}"), b(&pile), b(&order));
+            }
+        }
+    }
+    assert!(
+        used > 10,
+        "the pile was used in only {used} passes: too few to test"
+    );
+    eprintln!("the pile was used in {used} passes");
 }

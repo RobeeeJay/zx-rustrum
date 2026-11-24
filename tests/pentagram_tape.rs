@@ -7,8 +7,8 @@
 use zx_rustrum::machine::{Model, Spectrum};
 
 const TAPE: &str = "assemblies/pentagram/Pentagram 128.tap";
-const PLAYED: &str = "assemblies/pentagram/Pentagram order.szx";
-const PLAYED_MAP: &str = "assemblies/pentagram/Pentagram order.map";
+const PLAYED: &str = "assemblies/pentagram/Pentagram pile.szx";
+const PLAYED_MAP: &str = "assemblies/pentagram/Pentagram pile.map";
 /// The original's loading screen, block 3 of its tape.
 const LOADING_SCREEN: &str = "assemblies/pentagram/loading screen.scr";
 
