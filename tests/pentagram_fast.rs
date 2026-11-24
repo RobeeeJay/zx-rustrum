@@ -599,8 +599,10 @@ fn the_menu_tune_is_the_beeper_builds_note_for_note() {
 
 /// The busy rooms (busy_states.py): the original at check_room_changed after
 /// frames 40,000 (room 80), 103,000 (room 69) and 69,000 (room 2), with 40 to
-/// 44 records in use.
-const BUSY: [u32; 3] = [40_000, 103_000, 69_000];
+/// 44 records in use; and 38, room 38 as the user saved it slow
+/// (make_the_saved_room_state, busy38.sna): a stone block moving through a
+/// pile of twenty large objects, 32 records in use.
+const BUSY: [u32; 4] = [40_000, 103_000, 69_000, 38];
 
 /// A build with the game's state from `sna` (the original at
 /// check_room_changed in a busy room) carried into it: the screen, the
@@ -708,8 +710,12 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (MEMORY2, MEMORY2_MAP),
         (MEMORY3, MEMORY3_MAP),
         (PACED, PACED_MAP),
+        (ORDER, ORDER_MAP),
     ]
 }
+
+const ORDER: &str = "assemblies/pentagram/out/order fixed.szx";
+const ORDER_MAP: &str = "assemblies/pentagram/out/order fixed.map";
 
 const PACED: &str = "assemblies/pentagram/out/paced fixed.szx";
 const PACED_MAP: &str = "assemblies/pentagram/out/paced fixed.map";
@@ -794,7 +800,7 @@ fn every_build_plays_the_same_game_in_busy_rooms() {
         let used = |p: &Vec<u8>| (0..52usize).filter(|o| p[records + o * 32] != 0).count();
         let (first, last) = (&runs[0][0], &runs[0][119]);
         assert!(
-            used(first) >= 40,
+            used(first) >= 30,
             "from frame {frame}: only {} records in use",
             used(first)
         );
@@ -825,6 +831,18 @@ fn how_fast_each_build_is() {
                 let sna =
                     std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
                 let mut spec = busy_machine(&sna, snap, map);
+                if *frame == 38 {
+                    // The recording's room 38 (frame 52,000) was tried first:
+                    // standing still there Sabreman dies at about frame 300,
+                    // and 1,000 frames measured the dying, the same in every
+                    // build. The saved room is measured over its first 30
+                    // passes too, as passes in 1,000 frames.
+                    let t: u64 = pass_times(spec, map, 30, false)
+                        .iter()
+                        .map(|(t, _)| t)
+                        .sum();
+                    return (30.0 * 1_000.0 * 70_908.0 / t as f64).round() as u16;
+                }
                 let before = passes(&spec);
                 let t = spec.bus.model.frame_t();
                 for _ in 0..1_000 {
@@ -876,7 +894,10 @@ fn profile_the_latest_build() {
     let mut spent: std::collections::HashMap<String, u64> = Default::default();
     let mut stalls = [0u64; 256];
     let mut total = 0u64;
-    for frame in BUSY {
+    // The three busy rooms memory.py places code by; not room 38, where
+    // standing still Sabreman dies part way.
+    for frame in &BUSY[..3] {
+        let frame = *frame;
         let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
         let mut spec = busy_machine(&sna, snap, map);
         spec.bus.stalls = Some(Box::new([0; 256]));
@@ -951,6 +972,7 @@ fn the_stack_stays_in_its_room() {
         (FAST, FAST_MAP),
         (DRAWING3, DRAWING3_MAP),
         (MEMORY3, MEMORY3_MAP),
+        (ORDER, ORDER_MAP),
     ] {
         stack_room(snap, map);
     }
@@ -1132,9 +1154,7 @@ fn every_build_draws_a_new_room_the_same() {
 }
 
 /// The records drawn in each of `count` passes, in the order draw_object
-/// was called, standing still in a busy room. Interrupts are off: the
-/// sprite drawer turns them on after a sprite's first row, and one taken
-/// with PC at draw_object's entry would come back to it and count twice.
+/// was called, standing still in a busy room.
 fn drawn_in_order(sna: &[u8], snap: &str, map: &str, count: usize) -> Vec<Vec<u16>> {
     let mut spec = busy_machine(sna, snap, map);
     let (draw, end_of_pass) = (
@@ -1142,11 +1162,20 @@ fn drawn_in_order(sna: &[u8], snap: &str, map: &str, count: usize) -> Vec<Vec<u1
         address(map, "check_room_changed"),
     );
     let (mut out, mut pass, mut last) = (Vec::new(), Vec::new(), None);
+    // An interrupt taken with PC at draw_object's entry comes back to it
+    // through ay_int_return: not a second draw. (Turning interrupts off
+    // instead, as this did, leaves a paced build waiting in HALT for ever.)
+    let back = std::fs::read_to_string(map)
+        .unwrap()
+        .lines()
+        .any(|l| l.starts_with("ay_int_return $"))
+        .then(|| address(map, "ay_int_return"));
+    let mut before = 0u16;
     while out.len() < count {
-        spec.cpu.iff1 = false;
-        if spec.cpu.pc == draw {
+        if spec.cpu.pc == draw && Some(before) != back {
             pass.push(spec.cpu.ix);
         }
+        before = spec.cpu.pc;
         spec.step_instruction();
         let n = passes(&spec);
         if spec.cpu.pc == end_of_pass && last != Some(n) {
@@ -1172,9 +1201,14 @@ fn every_pile_is_drawn_in_the_same_order() {
     for frame in BUSY {
         let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
         let want = drawn_in_order(&sna, STAGE1, STAGE1_MAP, 60);
-        let got = drawn_in_order(&sna, DRAWING3, DRAWING3_MAP, 60);
-        for (pass, (w, g)) in want.iter().zip(&got).enumerate() {
-            assert_eq!(w, g, "from frame {frame}, pass {pass}: the order drawn");
+        for (snap, map) in [(DRAWING3, DRAWING3_MAP), (ORDER, ORDER_MAP)] {
+            let got = drawn_in_order(&sna, snap, map, 60);
+            for (pass, (w, g)) in want.iter().zip(&got).enumerate() {
+                assert_eq!(
+                    w, g,
+                    "{snap} from frame {frame}, pass {pass}: the order drawn"
+                );
+            }
         }
         draws += want.iter().map(Vec::len).sum::<usize>();
     }
@@ -1433,4 +1467,176 @@ fn the_paced_build_holds_four_frames_a_pass() {
         median < 2.0,
         "the unpaced build at 4x has a median of {median:.2} frames a pass"
     );
+}
+
+// The room the user saved slow (assemblies/pentagram/Pentagram-slow-snapshot.szx,
+// room 38) made into a busy state like the others: the original's layout, so
+// busy_machine can carry it into any build. The snapshot is the paced build as
+// it was laid out with memory.py's 16 spare bytes a region; DIR holds that
+// layout rebuilt (its map, checked against the snapshot: only workspace,
+// rewritten operands, the templates and the object store differ). Everything
+// that names a place in that layout is put back to the original's: the
+// buffer, the object store, the room data's pointer, the font's, and each
+// record's place in the store. The recording's own room 38 (frame 52,000) is
+// another scene: three things or more move there, and standing still
+// Sabreman dies within 300 frames. Run by hand:
+// SAVED_LAYOUT=DIR cargo test --release --test pentagram_fast make_the_saved_room_state -- --ignored
+#[test]
+#[ignore]
+fn make_the_saved_room_state() {
+    let Ok(dir) = std::env::var("SAVED_LAYOUT") else {
+        eprintln!("no SAVED_LAYOUT; skipping");
+        return;
+    };
+    let map = format!("{dir}/paced.map");
+    let spec = machine("assemblies/pentagram/Pentagram-slow-snapshot.szx");
+    let orig = std::fs::read("assemblies/pentagram/out/original.bin").unwrap();
+    let mut mem = vec![0u8; 0xC000];
+    mem[0x5B80 - 0x4000..].copy_from_slice(&orig[..0x10000 - 0x5B80]);
+    for a in (0x4000..0x5B00u16).chain(STATE) {
+        mem[usize::from(a) - 0x4000] = spec.bus.peek_raw(a);
+    }
+    let buffer = address(&map, "title_picture");
+    for i in 0..0x1800u16 {
+        mem[0xD88F - 0x4000 + usize::from(i)] = spec.bus.peek_raw(buffer + i);
+    }
+    let store = address(&map, "object_store");
+    for i in 0..18 * 16u16 {
+        mem[0xD432 - 0x4000 + usize::from(i)] = spec.bus.peek_raw(store + i);
+    }
+    let word = |mem: &Vec<u8>, a: u16| {
+        u16::from_le_bytes([
+            mem[usize::from(a) - 0x4000],
+            mem[usize::from(a) - 0x4000 + 1],
+        ])
+    };
+    let put = |mem: &mut Vec<u8>, a: u16, w: u16| {
+        mem[usize::from(a) - 0x4000] = w as u8;
+        mem[usize::from(a) - 0x4000 + 1] = (w >> 8) as u8;
+    };
+    let kinds = word(&mem, 0xA73A)
+        .wrapping_sub(address(&map, "room_data"))
+        .wrapping_add(0x5E07);
+    put(&mut mem, 0xA73A, kinds);
+    let font = word(&mem, 0xA732)
+        .wrapping_sub(address(&map, "digits_font"))
+        .wrapping_add(0x8355);
+    put(&mut mem, 0xA732, font);
+    for r in 0..54u16 {
+        let p = 0xA76F + r * 32 + 0x10;
+        let w = word(&mem, p);
+        if (store..store + 18 * 16).contains(&w) {
+            put(&mut mem, p, w - store + 0xD432);
+        }
+    }
+    let mut sna = vec![0u8; 27];
+    sna.extend_from_slice(&mem);
+    std::fs::write("assemblies/pentagram/out/busy38.sna", sna).unwrap();
+    eprintln!(
+        "room {}, {} records in use",
+        mem[0xA76F + 8 - 0x4000],
+        (0..52u16)
+            .filter(|i| mem[usize::from(0xA7AF + i * 32) - 0x4000] != 0)
+            .count()
+    );
+}
+
+/// One pass of `spec`, from wherever it is to `check_room_changed`: the
+/// records drawn, in order, and whether last pass's order was reused.
+fn rest_of_pass(mut spec: Spectrum, map: &str) -> (Vec<u16>, bool) {
+    let (draw, back, replay, end) = (
+        address(map, "draw_object"),
+        address(map, "ay_int_return"),
+        address(map, "order_replay"),
+        address(map, "check_room_changed"),
+    );
+    let (mut drawn, mut reused, mut before) = (Vec::new(), false, 0u16);
+    for _ in 0..2_000_000 {
+        let pc = spec.cpu.pc;
+        if pc == end && before != back {
+            return (drawn, reused);
+        }
+        if pc == draw && before != back {
+            drawn.push(spec.cpu.ix);
+        }
+        reused |= pc == replay;
+        before = pc;
+        spec.step_instruction();
+    }
+    panic!(
+        "no end of the pass in 2,000,000 instructions; PC ${:04X}",
+        spec.cpu.pc
+    );
+}
+
+// Reusing last pass's order (order.py) has to give the full run's order
+// from any machine, not only from the passes the recordings reach: in those,
+// last pass's answers taken for the wrong object never changed an order, so
+// breaking which answers are kept passed every other test. At each check in
+// each busy room, one object of the pile is moved a few pixels along one
+// axis and the rest of the pass is run twice: as built, and made to take the
+// full run (order_rest 1). The two have to draw the same records in the same
+// order. An object moved by hand is one the check has kept no answers for.
+#[test]
+fn a_reused_order_is_the_order_the_full_run_draws() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    let map = ORDER_MAP;
+    let (check, rest, back, list, table) = (
+        address(map, "order_check"),
+        address(map, "order_rest"),
+        address(map, "ay_int_return"),
+        address(map, "l_B55A"),
+        address(map, "object_table") & 0xFF00,
+    );
+    let mut seed = 0x2545_F491u32;
+    let (mut tried, mut reused) = (0, 0);
+    for frame in BUSY {
+        let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
+        let mut spec = busy_machine(&sna, ORDER, map);
+        let (mut checks, mut before) = (0, 0u16);
+        while checks < 40 {
+            if spec.cpu.pc == check && before != back {
+                checks += 1;
+                let pile: Vec<u8> = (0..64u16)
+                    .map(|i| spec.bus.peek_raw(list + i))
+                    .take_while(|b| *b != 0xFF)
+                    .collect();
+                for _ in 0..3 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let object = u16::from(pile[(seed >> 8) as usize % pile.len()] & 0x7F) + 1;
+                    let record = u16::from_le_bytes([
+                        spec.bus.peek_raw(table + object),
+                        spec.bus.peek_raw(table + (object | 0x80)),
+                    ]);
+                    let field = record + 1 + (seed >> 16) as u16 % 3;
+                    let by = [-4i8, -3, -2, -1, 1, 2, 3, 4][(seed >> 24) as usize % 8];
+                    let mut built = spec.clone();
+                    let was = built.bus.peek_raw(field);
+                    built.bus.poke(field, was.wrapping_add_signed(by));
+                    let mut full = built.clone();
+                    full.bus.poke(rest, 1);
+                    let (got, again) = rest_of_pass(built, map);
+                    let (want, _) = rest_of_pass(full, map);
+                    assert_eq!(
+                        got, want,
+                        "from frame {frame}, check {checks}: object {} moved {by} at ${field:04X}, \
+                         reused {again}: the order drawn",
+                        object - 1
+                    );
+                    tried += 1;
+                    reused += usize::from(again);
+                }
+            }
+            before = spec.cpu.pc;
+            spec.step_instruction();
+        }
+    }
+    assert!(
+        reused > 40,
+        "only {reused} of {tried} moved passes reused an order: too few to test"
+    );
+    eprintln!("{reused} of {tried} moved passes reused an order");
 }

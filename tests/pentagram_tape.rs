@@ -7,8 +7,8 @@
 use zx_rustrum::machine::{Model, Spectrum};
 
 const TAPE: &str = "assemblies/pentagram/Pentagram 128.tap";
-const PLAYED: &str = "assemblies/pentagram/Pentagram paced.szx";
-const PLAYED_MAP: &str = "assemblies/pentagram/Pentagram paced.map";
+const PLAYED: &str = "assemblies/pentagram/Pentagram order.szx";
+const PLAYED_MAP: &str = "assemblies/pentagram/Pentagram order.map";
 /// The original's loading screen, block 3 of its tape.
 const LOADING_SCREEN: &str = "assemblies/pentagram/loading screen.scr";
 
@@ -175,7 +175,7 @@ fn the_tape_starts_the_game_as_the_snapshot_does() {
     starts_as_the_snapshot_does(tape);
 }
 
-// The paced build is for the CPU turbo, and the ROM times a tape's pulses in
+// The build is paced for the CPU turbo, and the ROM times a tape's pulses in
 // CPU cycles, so at four times the speed it can't read them: a block
 // Fastload doesn't answer never loads.
 #[test]
