@@ -1183,7 +1183,9 @@ fn drawn_in_order(sna: &[u8], snap: &str, map: &str, count: usize) -> Vec<Vec<u1
         .then(|| address(map, "pile_skip_one"));
     let mut before = 0u16;
     while out.len() < count {
-        if (spec.cpu.pc == draw && Some(before) != back) || Some(spec.cpu.pc) == kept {
+        // Either way, an interrupt taken there comes back to it through
+        // ay_int_return, and is not a second one.
+        if (spec.cpu.pc == draw || Some(spec.cpu.pc) == kept) && Some(before) != back {
             pass.push(spec.cpu.ix);
         }
         before = spec.cpu.pc;
@@ -1788,7 +1790,12 @@ fn the_kept_pile_shows_and_leaves_what_drawing_would() {
         let mut pile = busy_machine(&sna, PILE, PILE_MAP);
         let mut order = busy_machine(&sna, ORDER, ORDER_MAP);
         let (mut last_kept, mut changes) = (false, 0);
+        let used_at = address(PILE_MAP, "pile_used") - 0xC000;
         for pass in 0..40 {
+            // Giving up on a room whose kept rectangles go unused is about
+            // speed, and the changes made here would have it give up at
+            // once: what was made last is called used, so the rest is tested.
+            pile.bus.ram[3 * 0x4000 + usize::from(used_at)] = 1;
             for a in 0x8000..0x9800u16 {
                 let b = next() as u8;
                 pile.bus.poke(a, b);
@@ -1830,6 +1837,29 @@ fn the_kept_pile_shows_and_leaves_what_drawing_would() {
                 let kind = pile.bus.peek_raw(other);
                 turn_sprite(&mut pile, PILE_MAP, kind);
                 turn_sprite(&mut order, ORDER_MAP, kind);
+            }
+            // Every fourth pass, the first object after the kept part, the
+            // mover that ended it, moved a little along x, y or z: its place
+            // may leave
+            // the rectangle kept round it with nothing kept changed. What is
+            // kept outside the rectangles is rubbish, so a place copied from
+            // outside one shows.
+            let rects = address(PILE_MAP, "pile_rects") - 0xC000;
+            let image = address(PILE_MAP, "pile_image") - 0xC000;
+            let n = pile
+                .bus
+                .bank_byte(3, address(PILE_MAP, "pile_nrects") - 0xC000);
+            let inside = |pile: &Spectrum, row: u16, col: u16| {
+                (0..u16::from(n)).any(|i| {
+                    let r = |k| u16::from(pile.bus.bank_byte(3, rects + i * 4 + k));
+                    (r(0)..r(1)).contains(&col) && (r(2)..r(3)).contains(&row)
+                })
+            };
+            for i in 0..0x1800u16 {
+                let b = next() as u8;
+                if !inside(&pile, i / 32, i % 32) {
+                    pile.bus.ram[3 * 0x4000 + usize::from(image + i)] = b;
+                }
             }
             // After a pass that used the band, three times a room, one kept
             // object made another kind just as
@@ -1890,4 +1920,133 @@ fn the_kept_pile_shows_and_leaves_what_drawing_would() {
         "the pile was used in only {used} passes: too few to test"
     );
     eprintln!("the pile was used in {used} passes");
+}
+
+// A place is copied from what is kept only if it lies inside a kept
+// rectangle; one that has gone past every rectangle on any edge has to be
+// drawn, and the rectangles made again. Moving the block in the recorded
+// rooms changes the drawing order, so nothing is reused, and only the left
+// edge was ever tested by the game: the other three could be taken out and
+// every other test passed. So, at a moment in the saved room where the
+// rectangles are about to be used, a copy has its first place made one of
+// them with one edge a byte or a row further out, inside no other, and must
+// make them again rather than copy. Every edge has to be tried.
+#[test]
+fn a_place_outside_every_kept_rectangle_is_not_copied() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    let map = PILE_MAP;
+    let (replay, skip, make, next, places, count, rects, n) = (
+        address(map, "order_replay"),
+        address(map, "pile_skip"),
+        address(map, "pile_make"),
+        address(map, "order_replay_next"),
+        address(map, "clip_table"),
+        0xA710u16, // How many places this pass.
+        address(map, "pile_rects") - 0xC000,
+        address(map, "pile_nrects") - 0xC000,
+    );
+    let decide = |mut s: Spectrum| {
+        for _ in 0..2_000_000 {
+            match s.cpu.pc {
+                pc if pc == skip => return "copied",
+                pc if pc == make => return "made",
+                pc if pc == next => return "neither",
+                _ => s.step_instruction(),
+            }
+        }
+        panic!("no decision; PC ${:04X}", s.cpu.pc);
+    };
+    let sna = std::fs::read("assemblies/pentagram/out/busy38.sna").unwrap();
+    let mut spec = busy_machine(&sna, PILE, map);
+    let at = loop {
+        if spec.cpu.pc == replay && decide(spec.clone()) == "copied" {
+            break spec;
+        }
+        spec.step_instruction();
+    };
+    let kept: Vec<[u8; 4]> = (0..u16::from(at.bus.bank_byte(3, n)))
+        .map(|i| std::array::from_fn(|k| at.bus.bank_byte(3, rects + i * 4 + k as u16)))
+        .collect();
+    assert!(at.bus.peek_raw(count) > 0, "no places");
+    let inside = |p: [u8; 4]| {
+        kept.iter()
+            .any(|r| r[0] <= p[0] && p[1] <= r[1] && r[2] <= p[2] && p[3] <= r[3])
+    };
+    let mut tried = [false; 4];
+    for r in &kept {
+        for edge in 0..4 {
+            // The rectangle itself, one edge a byte or a row further out.
+            let mut p = *r;
+            let limit = [0, 0x20, 0, 0xC0][edge];
+            if p[edge] == limit {
+                continue;
+            }
+            p[edge] = if edge % 2 == 0 {
+                p[edge] - 1
+            } else {
+                p[edge] + 1
+            };
+            if inside(p) {
+                continue;
+            }
+            let mut moved = at.clone();
+            for (k, v) in p.iter().enumerate() {
+                moved.bus.poke(places + k as u16, *v);
+            }
+            assert_eq!(
+                decide(moved),
+                "made",
+                "the first place put at {p:?}, edge {edge} outside {r:?} (kept: {kept:?}): not made again"
+            );
+            tried[edge] = true;
+        }
+    }
+    assert_eq!(tried, [true; 4], "edges that could be put outside {kept:?}");
+}
+
+// Making the kept rectangles costs about half a pass's drawing, so a room
+// that makes them and never uses them pays for nothing: room 80's order
+// changes every few passes, and it made two in 30 passes and used neither.
+// After one goes unused, no more are made until the room changes. The saved
+// room, where they are used, must go on using them.
+#[test]
+fn a_room_that_never_uses_the_kept_pile_stops_making_it() {
+    let need = busy_files();
+    if !have(&need.iter().map(String::as_str).collect::<Vec<_>>()) {
+        return;
+    }
+    let (keep, skip, end) = (
+        address(PILE_MAP, "b3_pile_keep"),
+        address(PILE_MAP, "pile_skip"),
+        address(PILE_MAP, "check_room_changed"),
+    );
+    let count = |frame: u32| {
+        let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
+        let mut spec = busy_machine(&sna, PILE, PILE_MAP);
+        let (mut n, mut last, mut made, mut used) = (0, None, 0, 0);
+        while n < 30 {
+            made += usize::from(spec.cpu.pc == keep);
+            used += usize::from(spec.cpu.pc == skip);
+            spec.step_instruction();
+            let p = passes(&spec);
+            if spec.cpu.pc == end && last != Some(p) {
+                last = Some(p);
+                n += 1;
+            }
+        }
+        (made, used)
+    };
+    let (made, used) = count(40_000);
+    assert!(
+        made <= 1 && used == 0,
+        "room 80 made the rectangles {made} times and used them {used} times in 30 passes"
+    );
+    let (made, used) = count(38);
+    assert!(
+        used >= 10,
+        "the saved room made the rectangles {made} times and used them only {used} times"
+    );
 }
