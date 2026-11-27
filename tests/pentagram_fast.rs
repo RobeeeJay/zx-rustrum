@@ -601,8 +601,13 @@ fn the_menu_tune_is_the_beeper_builds_note_for_note() {
 /// frames 40,000 (room 80), 103,000 (room 69) and 69,000 (room 2), with 40 to
 /// 44 records in use; and 38, room 38 as the user saved it slow
 /// (make_the_saved_room_state, busy38.sna): a stone block moving through a
-/// pile of twenty large objects, 32 records in use.
-const BUSY: [u32; 4] = [40_000, 103_000, 69_000, 38];
+/// pile of twenty large objects, 32 records in use; and 69, room 69 as the
+/// user saved it slow (slow-room.szx, the pile build from its tape, made into
+/// busy69.sna the same way with SAVED_MAP): four things moving among 36
+/// records, so the order is never reused. Its builds read R as nought, as
+/// every build here does, and it runs lighter than the snapshot: 7.17 frames
+/// a pass at 1x against 7.86, where the tape build run from it takes 7.74.
+const BUSY: [u32; 5] = [40_000, 103_000, 69_000, 38, 69];
 
 /// A build with the game's state from `sna` (the original at
 /// check_room_changed in a busy room) carried into it: the screen, the
@@ -712,6 +717,7 @@ fn builds() -> Vec<(&'static str, &'static str)> {
         (PACED, PACED_MAP),
         (ORDER, ORDER_MAP),
         (PILE, PILE_MAP),
+        (LOOPS, LOOPS_MAP),
     ]
 }
 
@@ -719,6 +725,8 @@ const ORDER: &str = "assemblies/pentagram/out/order fixed.szx";
 const ORDER_MAP: &str = "assemblies/pentagram/out/order fixed.map";
 const PILE: &str = "assemblies/pentagram/out/pile fixed.szx";
 const PILE_MAP: &str = "assemblies/pentagram/out/pile fixed.map";
+const LOOPS: &str = "assemblies/pentagram/out/loops fixed.szx";
+const LOOPS_MAP: &str = "assemblies/pentagram/out/loops fixed.map";
 
 const PACED: &str = "assemblies/pentagram/out/paced fixed.szx";
 const PACED_MAP: &str = "assemblies/pentagram/out/paced fixed.map";
@@ -786,9 +794,13 @@ fn every_build_plays_the_same_game_in_busy_rooms() {
     let mut changed = 0;
     for frame in BUSY {
         let sna = std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
+        // In room 69 as the user saved it, Sabreman is killed standing still
+        // at pass 81 in the builds that read R as nought, and the game goes
+        // back to the menu: 70 passes there.
+        let count = if frame == 69 { 70 } else { 120 };
         let runs: Vec<Vec<Vec<u8>>> = builds()
             .iter()
-            .map(|(s, m)| play_still(busy_machine(&sna, s, m), m, 120))
+            .map(|(s, m)| play_still(busy_machine(&sna, s, m), m, count))
             .collect();
         for (i, run) in runs.iter().enumerate().skip(1) {
             if let Some(what) = first_difference(&runs[0], run) {
@@ -801,7 +813,7 @@ fn every_build_plays_the_same_game_in_busy_rooms() {
         // Busy, and alive: the records in use, and the game moving on.
         let records = 0x1B00 + usize::from(0xA7AF - STATE.start);
         let used = |p: &Vec<u8>| (0..52usize).filter(|o| p[records + o * 32] != 0).count();
-        let (first, last) = (&runs[0][0], &runs[0][119]);
+        let (first, last) = (&runs[0][0], &runs[0][count - 1]);
         assert!(
             used(first) >= 30,
             "from frame {frame}: only {} records in use",
@@ -813,7 +825,7 @@ fn every_build_plays_the_same_game_in_busy_rooms() {
     }
     assert!(
         changed > 60,
-        "{changed} bytes of the records changed in all three rooms"
+        "{changed} bytes of the records changed in all the rooms"
     );
 }
 
@@ -834,7 +846,7 @@ fn how_fast_each_build_is() {
                 let sna =
                     std::fs::read(format!("assemblies/pentagram/out/busy{frame}.sna")).unwrap();
                 let mut spec = busy_machine(&sna, snap, map);
-                if *frame == 38 {
+                if *frame == 38 || *frame == 69 {
                     // The recording's room 38 (frame 52,000) was tried first:
                     // standing still there Sabreman dies at about frame 300,
                     // and 1,000 frames measured the dying, the same in every
@@ -977,6 +989,7 @@ fn the_stack_stays_in_its_room() {
         (MEMORY3, MEMORY3_MAP),
         (ORDER, ORDER_MAP),
         (PILE, PILE_MAP),
+        (LOOPS, LOOPS_MAP),
     ] {
         stack_room(snap, map);
     }
@@ -1505,8 +1518,13 @@ fn make_the_saved_room_state() {
         eprintln!("no SAVED_LAYOUT; skipping");
         return;
     };
-    let map = format!("{dir}/paced.map");
-    let spec = machine("assemblies/pentagram/Pentagram-slow-snapshot.szx");
+    // The first saved room by default; another with SAVED_MAP (its layout's
+    // map, in place of DIR/paced.map), SAVED_SNAPSHOT and SAVED_AS.
+    let map = std::env::var("SAVED_MAP").unwrap_or(format!("{dir}/paced.map"));
+    let snapshot = std::env::var("SAVED_SNAPSHOT")
+        .unwrap_or("assemblies/pentagram/Pentagram-slow-snapshot.szx".into());
+    let saved_as = std::env::var("SAVED_AS").unwrap_or("busy38".into());
+    let spec = machine(&snapshot);
     let orig = std::fs::read("assemblies/pentagram/out/original.bin").unwrap();
     let mut mem = vec![0u8; 0xC000];
     mem[0x5B80 - 0x4000..].copy_from_slice(&orig[..0x10000 - 0x5B80]);
@@ -1548,7 +1566,7 @@ fn make_the_saved_room_state() {
     }
     let mut sna = vec![0u8; 27];
     sna.extend_from_slice(&mem);
-    std::fs::write("assemblies/pentagram/out/busy38.sna", sna).unwrap();
+    std::fs::write(format!("assemblies/pentagram/out/{saved_as}.sna"), sna).unwrap();
     eprintln!(
         "room {}, {} records in use",
         mem[0xA76F + 8 - 0x4000],
@@ -2049,4 +2067,53 @@ fn a_room_that_never_uses_the_kept_pile_stops_making_it() {
         used >= 10,
         "the saved room made the rectangles {made} times and used them only {used} times"
     );
+}
+
+// fill_rect stores up to 32 bytes a row by a jump into a run of stores
+// (loops.py), and leaves the old loop to anything wider, or 0, which the loop
+// took as 256. Its callers read registers after it, so it has to leave
+// memory, every register and the flags as the old loop did, at every width
+// either way of the change: the widths the game uses never reach the old
+// loop's.
+#[test]
+fn the_quick_fill_leaves_everything_as_the_old_loop_did() {
+    if !have(&[PILE, PILE_MAP, LOOPS, LOOPS_MAP, "roms/128.rom"]) {
+        return;
+    }
+    for width in [0u8, 1, 5, 8, 31, 32, 33, 40] {
+        for (rows, value, col) in [(1u8, 0u8, 0u16), (3, 0xA5, 3), (7, 0, 30)] {
+            let run = |snap: &str, map: &str| {
+                let mut spec = machine(snap);
+                for a in 0x8000..0x9800u16 {
+                    spec.bus.poke(a, (a ^ (a >> 7)) as u8);
+                }
+                spec.cpu.b = width;
+                spec.cpu.c = rows;
+                spec.cpu.a = value;
+                spec.cpu.f = 0x00;
+                spec.cpu.d = 0x12;
+                spec.cpu.e = 0x34;
+                let at = 0x8000 + 32 * 9 + col;
+                spec.cpu.h = (at >> 8) as u8;
+                spec.cpu.l = at as u8;
+                call(&mut spec, address(map, "fill_rect"));
+                let c = &spec.cpu;
+                let regs = [c.a, c.f, c.b, c.c, c.d, c.e, c.h, c.l];
+                let mem: Vec<u8> = (0x8000..0x9800u16).map(|a| spec.bus.peek_raw(a)).collect();
+                (regs, mem)
+            };
+            let (old_regs, old_mem) = run(PILE, PILE_MAP);
+            let (new_regs, new_mem) = run(LOOPS, LOOPS_MAP);
+            assert_eq!(
+                new_regs, old_regs,
+                "A F B C D E H L after a fill {width} wide, {rows} rows of ${value:02X} at column {col}"
+            );
+            if let Some(i) = old_mem.iter().zip(&new_mem).position(|(a, b)| a != b) {
+                panic!(
+                    "a fill {width} wide, {rows} rows of ${value:02X} at column {col}: ${:04X} is ${:02X}, the old loop left ${:02X}",
+                    0x8000 + i, new_mem[i], old_mem[i]
+                );
+            }
+        }
+    }
 }
