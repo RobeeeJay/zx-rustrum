@@ -24,7 +24,10 @@ check on what to expect. Knight Lore, the same engine with no free memory, is th
 second: [references/knight-lore.md](references/knight-lore.md). Trap Door, a
 different engine (a picture language drawn in character cells, no pacing, no
 `LD A,R`), is the third: [references/trap-door.md](references/trap-door.md) has
-what carried over and what did not, and the sound lessons. The Filmation scripts are in `assemblies/alien-8/` (gitignored, since
+what carried over and what did not, and the sound lessons. Pentagram, the
+third on Filmation, is the fourth: [references/pentagram.md](references/pentagram.md)
+has the algorithms for rooms where a few things move through a still pile,
+and how to test caches on states the recordings never reach. The Filmation scripts are in `assemblies/alien-8/` (gitignored, since
 they carry the game's code) and work by swapping exact passages of its
 disassembly, so **they are a pattern to copy for each game, not a tool to run on
 another one**. A game with the same engine (Knight Lore shares about two thirds
@@ -115,6 +118,9 @@ These are the habits that caught nearly every mistake. Set them up first.
 - **Every test checked against the bug.** Put the fault in, watch the test fail
   with a message that says why, take it out. Do it for every change; a test that
   has never failed has not been shown to test anything.
+- **Say which speed a measure ran at.** Read the test for its turbo rather
+  than remembering it: Pentagram's tables said turbo 4 for days and were at
+  1x.
 - **Measure speed as passes in 1,000 frames**, from the same state in each build,
   in the first room walked and in each busy room. Profile by charging each
   instruction's T-states to the label it ran in, bucketed by job (drawing,
@@ -367,6 +373,14 @@ start or end of a game. Then `banked.py`, a step at a time, each behind
   attack and a release instead of the envelope. Check the volumes a frame at a
   time through the AY's registers, and say they haven't been listened to.
 
+**Reuse what a pass worked out, exactly, when nothing it read has changed.**
+Pentagram reuses last pass's drawing order when the list and every pair with
+a mover answer as before, and keeps the still pile as a picture. Both need
+the fields read and written listed off the code, a rest where they keep
+failing, and a side-by-side test that changes things the game could change
+(references/pentagram.md). Count what the check costs, not only what it
+saves: the first order check cost twelve times its estimate.
+
 **The banks can hold an algorithm, not only code.** Where there is nothing to
 shift, mirror or page out, look for work a pass repeats with the same result.
 Trap Door keeps each object's last pure drawing in bank 6 and replays it when
@@ -377,7 +391,11 @@ key may draw differently). Code that runs while the bank is in at $C000 must be
 in fixed memory, and the bank needs its own copy of the IM 2 table and of
 anything the interrupt handler reads above $C000.
 
-**Memory runs out.** Keep a running account of what is free where. A step that
+**Memory runs out.** Keep a running account of what is free where. When
+uncontended memory is full, move its coldest whole units (Alien 8's
+`segments`, timed over every busy room) into contended memory, biggest
+first. Check which banks are paged when a routine is entered before putting
+it in a bank. A step that
 makes code longer than the old layout has room for can still be made: apply it
 in the layout step, before measuring, and measure with the anchor it would
 overflow taken out (only distances between labels are used). When a step
