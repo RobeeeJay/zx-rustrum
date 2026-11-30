@@ -551,6 +551,20 @@ fn every_sound_plays_on_the_ay_as_on_the_beeper() {
             call(&mut tmp, address(AY_MAP, "ay_quiet"));
             call(&mut tmp, address(AY_MAP, "ay_sound"));
             ay = tmp;
+            // Sounding at once, at the first cycle's period: a sound shorter
+            // than the time to the next interrupt is otherwise never heard.
+            let first = {
+                let next = if ons.len() > 1 { ons[1] } else { end };
+                ((next - ons[0]) / 32) as u16
+            };
+            let regs = &ay.bus.audio.ay.regs;
+            let tp = u16::from(regs[0]) | u16::from(regs[1] & 0x0F) << 8;
+            assert!(
+                regs[8] & 0x0F == 15 && tp.abs_diff(first) <= 1,
+                "{label}+{offset:04X} L ${l:02X}: as ay_sound returns, the AY's period {tp} at volume {}, the beeper's first {first}",
+                regs[8] & 0x0F
+            );
+            checked += 1;
             ay.cpu.iff1 = true;
             ay.cpu.iff2 = true;
             for k in 1.. {
@@ -567,12 +581,12 @@ fn every_sound_plays_on_the_ay_as_on_the_beeper() {
                     u16::from(regs[0]) | u16::from(regs[1] & 0x0F) << 8,
                     regs[8] & 0x0F,
                 );
-                let t = k as u64 * frame_t;
-                // Within 1,000 T-states of the end, either way: the AY counts
-                // the sound from the frame it began in, the beeper from its
-                // first OUT, 180 T-states in, and contended OUTs add a few
-                // more (the sound at $A457, L 7, ends 221 T-states past a
-                // frame by the beeper and 12 before it by the AY's count).
+                // The driver counts half a frame as gone at the first tick,
+                // since a sound starts anywhere in a frame: half the time on
+                // average to the interrupt. Within 1,000 T-states of the end,
+                // either way, since the beeper counts from its first OUT, 180
+                // T-states in, and contended OUTs add a few more.
+                let t = k as u64 * frame_t - frame_t / 2;
                 if t + 1_000 >= end && volume == 0 {
                     break;
                 }
@@ -601,6 +615,70 @@ fn every_sound_plays_on_the_ay_as_on_the_beeper() {
     assert!(checked > 50, "only {checked} frames checked");
 }
 
+// Two sounds asked for in one pass are both heard: each takes a channel of
+// its own, where the first driver's one channel let the second cut the first
+// off. A fourth takes the channel started longest ago.
+#[test]
+#[ignore]
+fn sounds_asked_for_together_take_channels_of_their_own() {
+    if !have(&[AY, "roms/128.rom"]) {
+        return;
+    }
+    let mut ay = bare_128k(&std::fs::read(AY).unwrap());
+    call(&mut ay, address(AY_MAP, "ay_quiet"));
+    let volumes =
+        |ay: &Spectrum| -> Vec<u8> { (8..11).map(|r| ay.bus.audio.ay.regs[r] & 0x0F).collect() };
+    // The pick-up sound at $A3F4, then $A457 and $A19E, then $A3F4 again.
+    let asks = [
+        (0xA3F4u16, 0x0Cu8),
+        (0xA457, 0x05),
+        (0xA19E, 0x18),
+        (0xA3F4, 0x0C),
+    ];
+    let mut periods = Vec::new();
+    for (n, (ix, l)) in asks.iter().enumerate() {
+        ay.cpu.ix = *ix;
+        ay.cpu.l = *l;
+        call(&mut ay, address(AY_MAP, "ay_sound"));
+        let r = &ay.bus.audio.ay.regs;
+        periods.push(
+            (0..3)
+                .map(|c| u16::from(r[2 * c]) | u16::from(r[2 * c + 1] & 0x0F) << 8)
+                .collect::<Vec<u16>>(),
+        );
+        let want: Vec<u8> = (0..3).map(|c| if c <= n { 15 } else { 0 }).collect();
+        assert_eq!(
+            volumes(&ay),
+            want,
+            "after {} sounds the volumes of A, B and C",
+            n + 1
+        );
+    }
+    // The fourth went to A, the oldest, and B and C kept theirs.
+    assert_eq!(
+        (periods[3][1], periods[3][2]),
+        (periods[2][1], periods[2][2]),
+        "B and C as the fourth sound starts: {:?} then {:?}",
+        periods[2],
+        periods[3]
+    );
+    assert_eq!(
+        periods[3][0], periods[0][0],
+        "the fourth, the same sound as the first, on A: {:?}",
+        periods[3]
+    );
+}
+
+/// Runs an instruction and says whether it was the one at `at`, for one that
+/// leaves SP alone. An interrupt taken with PC at `at` returns there, so PC
+/// alone counts it twice: a pass of 1,276 T-states, the handler's, was found
+/// that way.
+fn ran(spec: &mut Spectrum, at: u16) -> bool {
+    let (there, sp) = (spec.cpu.pc == at, spec.cpu.sp);
+    spec.step_instruction();
+    there && spec.cpu.sp == sp
+}
+
 /// Calls `at` and runs until it returns, with interrupts held off, putting SP,
 /// PC and the interrupt state back afterwards.
 fn call(spec: &mut Spectrum, at: u16) {
@@ -625,11 +703,12 @@ fn call(spec: &mut Spectrum, at: u16) {
 // Effects in a row keep their time: the title's 256 logos each wait for
 // their sound, which on the beeper stopped the game with interrupts off. In
 // the AY build the AY plays it and the beeper's own loop, silenced, times it
-// where it always ran. What differs is that the interrupt now runs through
-// it: 6,800 T-states a frame, the AY's sound and the ROM's keyboard scan, from
-// contended memory. So the title takes about 11% longer, and with the
-// handler's time taken out, as long as it did to within 2% (the title's own
-// loop is in contended memory now too).
+// where it always ran. What differs is the driver's time: its interrupt
+// runs through the title, the AY's sound and the ROM's keyboard scan, and
+// ay_sound sets each sound's first cycle as it is asked, both from contended
+// memory. So the title takes about 16% longer, and with the driver's time
+// taken out, as long as it did to within 2% (the title's own loop is in
+// contended memory now too). One sound at a time, as on the beeper.
 #[test]
 #[ignore]
 fn the_title_takes_as_long_as_it_did() {
@@ -649,19 +728,40 @@ fn the_title_takes_as_long_as_it_did() {
         spec.cpu.pc = address(map, "title_logos");
         spec.cpu.iff1 = ay;
         spec.cpu.iff2 = ay;
-        let handler = if ay { address(map, "ay_int") } else { 0 };
+        // The driver: its interrupt, and ay_sound, which now sets the
+        // sound's first cycle as it is asked for.
+        let driver = if ay {
+            [address(map, "ay_int"), address(map, "ay_sound")]
+        } else {
+            [0, 0]
+        };
         let start = spec.bus.total_t();
         let (mut inside, mut entered, mut sp0, mut spent) = (false, 0u64, 0u16, 0u64);
+        // Instructions run with more than one channel sounding: the beeper
+        // sounded one thing at a time.
+        let mut together = 0;
         while spec.cpu.pc != 0x5B00 {
-            if ay && !inside && spec.cpu.pc == handler {
+            if ay && !inside && driver.contains(&spec.cpu.pc) {
                 (inside, entered, sp0) = (true, spec.bus.total_t(), spec.cpu.sp);
             }
             spec.step_instruction();
+            if ay
+                && (8..11)
+                    .filter(|&r| spec.bus.audio.ay.regs[r] & 0x0F != 0)
+                    .count()
+                    > 1
+            {
+                together += 1;
+            }
             if inside && spec.cpu.sp == sp0 + 2 {
                 inside = false;
                 spent += spec.bus.total_t() - entered;
             }
         }
+        assert_eq!(
+            together, 0,
+            "{together} instructions of the title ran with two sounds at once"
+        );
         (spec.bus.total_t() - start, spent)
     };
     let ((beeper, _), (ay, handler)) = (time(MOVED_BIN, MOVED_MAP, false), time(AY, AY_MAP, true));
@@ -1083,15 +1183,14 @@ fn frames_a_pass() {
             spec.bus.turbo = turbo;
             let (mut last, mut n) = (None, 0);
             while n < 101 {
-                if spec.cpu.pc == main_loop {
-                    let t = spec.bus.total_t();
+                let t = spec.bus.total_t();
+                if ran(&mut spec, main_loop) {
                     if let Some(l) = last {
                         all.push((t - l) as f64 / 70_908.0);
                     }
                     last = Some(t);
                     n += 1;
                 }
-                spec.step_instruction();
             }
         }
         all.sort_by(f64::total_cmp);
@@ -1121,7 +1220,7 @@ fn the_paced_build_plays_the_same_game_as_the_fast_build() {
 
 // The user's choice: no pass quicker than 5 frames. A pass begins on the
 // fifth interrupt after the last began, or at once if it took longer, so
-// under the turbo, where every pass is quicker, each takes exactly 5; at 1x
+// under the turbo, where every pass is quicker, each begins 5 frames on; at 1x
 // a pass after a slow one begins part way through a frame, so it is held to
 // more than 4. From three places in the recording, keys up, 100 passes each.
 #[test]
@@ -1139,21 +1238,21 @@ fn the_paced_build_holds_five_frames_a_pass() {
         .map(|&f| moved_state_at(f))
         .collect();
     for turbo in [1u32, 2, 4] {
-        let mut all = Vec::new();
+        let (mut all, mut starts) = (Vec::new(), Vec::new());
         for state in &states {
             let mut spec = on_a_128k_as(state, Some((PACED, PACED_MAP)));
             spec.bus.turbo = turbo;
             let (mut last, mut n) = (None, 0);
             while n < 101 {
-                if spec.cpu.pc == main_loop {
-                    let t = spec.bus.total_t();
+                let t = spec.bus.total_t();
+                if ran(&mut spec, main_loop) {
                     if let Some(l) = last {
                         all.push((t - l) as f64 / 70_908.0);
+                        starts.push((t / 70_908 - l / 70_908, t % 70_908));
                     }
                     last = Some(t);
                     n += 1;
                 }
-                spec.step_instruction();
             }
         }
         all.sort_by(f64::total_cmp);
@@ -1166,11 +1265,140 @@ fn the_paced_build_holds_five_frames_a_pass() {
             quickest > 4.0,
             "a pass took {quickest:.2} frames at {turbo}x"
         );
+        // Under the turbo every pass begins in the frame five after the
+        // last began, once the interrupt's handler is done: 330 T-states into
+        // it as a rule, 3,925 at most, as the handler walks the cycles of
+        // three channels' sounds. So a pass takes 5 frames give or take a
+        // handler (4.96 to 5.05), and never drifts.
         if turbo == 4 {
+            let off: Vec<_> = starts
+                .iter()
+                .filter(|&&(f, t)| f != 5 || t > 5_000)
+                .collect();
             assert!(
-                all.iter().all(|f| (f - 5.0).abs() < 0.05),
-                "at 4x a pass took from {quickest:.2} to {slowest:.2} frames"
+                off.is_empty(),
+                "at 4x {} passes began elsewhere than early in the fifth frame on, the first (frames on, T-state) {:?}",
+                off.len(),
+                off.first()
             );
         }
     }
+}
+
+// Every sound the game asks for is heard: from three places in the recording,
+// keys up, 300 passes each of the paced build. Each call of ay_sound is
+// followed to the channel it took, and how long that channel's volume stayed
+// at 15 is timed. The first driver played one channel from the next tick,
+// counting a whole frame as gone, and the sound asked for most ($A3F4,
+// 29,000 T-states) was asked for 121 times and heard none: the earlier test
+// looked only at frame boundaries, after such a sound had ended.
+#[test]
+#[ignore]
+fn every_sound_the_game_asks_for_is_heard() {
+    if !have(&[RECORDING, MOVED, PACED, "roms/48.rom", "roms/128.rom"]) {
+        return;
+    }
+    let (start, sound, main_loop) = (
+        address(PACED_MAP, "ay_sound"),
+        address(PACED_MAP, "snd_sound"),
+        address(PACED_MAP, "main_loop"),
+    );
+    // Per sound: asked, heard, taken over while sounding, the times heard.
+    type Heard = (usize, usize, usize, Vec<u64>);
+    let mut asked: std::collections::BTreeMap<u16, Heard> = Default::default();
+    for frame in [20_000, 40_000, 60_000] {
+        let mut spec = on_a_128k_as(&moved_state_at(frame), Some((PACED, PACED_MAP)));
+        let mut passes = 0;
+        let (mut asking, mut ask_sp): (Option<u16>, u16) = (None, 0);
+        // Per channel: the sound on it, and since when it has been at 15.
+        let mut on: [Option<(u16, Option<u64>)>; 3] = [None; 3];
+        let finish = |asked: &mut std::collections::BTreeMap<u16, Heard>,
+                      ch: Option<(u16, Option<u64>)>,
+                      now: u64,
+                      taken: bool| {
+            if let Some((ix, since)) = ch {
+                let e = asked.entry(ix).or_default();
+                if let Some(t) = since {
+                    e.1 += 1;
+                    e.3.push(now - t);
+                    if taken {
+                        e.2 += 1;
+                    }
+                }
+            }
+        };
+        while passes < 300 {
+            let pc = spec.cpu.pc;
+            let now = spec.bus.total_t();
+            if pc == main_loop {
+                passes += 1;
+            }
+            // Counted as its PUSH AF runs, not when PC is first there: an
+            // interrupt taken there leaves PC there again on its return.
+            if pc == start + 1 && spec.cpu.sp == ask_sp.wrapping_sub(2) {
+                asking = Some(spec.cpu.ix);
+                asked.entry(spec.cpu.ix).or_default().0 += 1;
+            }
+            if pc == start {
+                ask_sp = spec.cpu.sp;
+            }
+            // snd_sound from ay_sound, with IY at the channel it chose.
+            if pc == sound {
+                if let Some(ix) = asking.take() {
+                    let ch = usize::from(spec.bus.peek_raw(spec.cpu.iy.wrapping_add(8)));
+                    let was = on[ch].take();
+                    let sounding = was.is_some_and(|(_, s)| s.is_some());
+                    finish(&mut asked, was, now, sounding);
+                    on[ch] = Some((ix, None));
+                }
+            }
+            for (ch, slot) in on.iter_mut().enumerate() {
+                let volume = spec.bus.audio.ay.regs[8 + ch] & 0x0F;
+                match slot {
+                    Some((_, since @ None)) if volume == 15 => *since = Some(now),
+                    Some((_, Some(_))) if volume == 0 => {
+                        finish(&mut asked, slot.take(), now, false);
+                    }
+                    _ => {}
+                }
+            }
+            spec.step_instruction();
+        }
+    }
+    let mut silent = Vec::new();
+    for (ix, (n, heard, taken, times)) in &mut asked {
+        times.sort_unstable();
+        let at = |q: usize| {
+            times
+                .get(times.len().saturating_sub(1) * q / 100)
+                .copied()
+                .unwrap_or(0)
+        };
+        eprintln!(
+            "sound ${ix:04X}: asked for {n} times, heard {heard}, taken over {taken}; \
+             T-states heard: least {}, median {}, most {}",
+            at(0),
+            at(50),
+            at(100)
+        );
+        // An ask still sounding at the end of the run is not yet counted.
+        if *heard + 1 < *n {
+            silent.push(format!("${ix:04X} heard {heard} of {n}"));
+        }
+    }
+    assert!(
+        asked.len() > 3,
+        "only {} different sounds asked for",
+        asked.len()
+    );
+    assert!(silent.is_empty(), "sounds not heard: {silent:?}");
+    // With three channels a sound is cut off only when four are wanted at
+    // once: 1 of 219 here, where one channel cut off 13.
+    let (heard, taken) = asked.values().fold((0, 0), |(h, t), (_, heard, taken, _)| {
+        (h + heard, t + taken)
+    });
+    assert!(
+        taken * 50 <= heard,
+        "{taken} of {heard} sounds heard were cut off by another"
+    );
 }

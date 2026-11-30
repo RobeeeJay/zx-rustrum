@@ -239,7 +239,14 @@ game runs faster while sound plays, since the sound's time is now the game's.
   effect routine inside a loop, and make those wait for the effect to end.
 - **An effect shorter than about half a frame barely sounds** when the handler
   works a frame at a time, and a wait that ends at an interrupt snaps to the
-  frame. Where the timing matters, time the wait in T-states.
+  frame. Where the timing matters, time the wait in T-states. Start each
+  effect's first tone in the call that asks for it, count half a frame as
+  gone at the first tick, and give effects that can overlap a channel each.
+  Popeye's first driver did none of these despite this warning: its
+  commonest effect was heard 0 times in 121, and a test comparing the AY
+  with the beeper at frame boundaries passed. Test by playing the game and
+  timing each effect's volume on its channel
+  ([references/popeye.md](references/popeye.md)).
 - **Don't start a sound with interrupts off.** An interrupt that falls in that
   window is lost, and a paced build loses a frame for it. Use a "being started"
   state that the handler leaves alone.

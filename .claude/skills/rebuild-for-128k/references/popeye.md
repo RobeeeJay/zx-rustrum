@@ -37,12 +37,17 @@ a 128K.
 |---|---|---|---|
 | Original | 130 | 110 | 102 |
 | Code out of contended memory | 149 | 125 | 117 |
-| AY free of the beeper | 160 | 128 | 125 |
+| AY free of the beeper | 159 | 127 | 124 |
 | PUSH clear | 168 | 136 | 133 |
 | Compare first | 178 | 142 | 139 |
-| Cheaper cells | 184 | 150 | 144 |
+| Cheaper cells | 183 | 149 | 142 |
 
-Paced at 5 frames, every pass takes 5.00 frames under the 4x turbo. The
+The AY rows are with the second sound driver (three channels, each sound
+at once); the first was about 1% quicker and lost most short sounds. The
+PUSH clear and compare first rows were measured with the first.
+
+Paced at 5 frames, every pass begins 5 frames after the last under the 4x
+turbo, once the interrupt's handler is done. The
 original takes 7.7 to 9.8 in play.
 
 ## Lessons That Apply to Any Game
@@ -102,6 +107,23 @@ the title takes 11.6% longer. The test takes the handler's time out and
 requires the rest within 2%. Time effects in a row with the beeper's own
 loop silenced (DI a NOP, its OUTs to `$FF`), where it always ran: a copy in
 contended memory made the title 1.38 times as long.
+
+**Test that a sound is heard, not what the driver does at each tick.** The
+first AY driver played one channel from the next interrupt, counting a whole
+frame as gone there, so a sound shorter than a frame had ended before it was
+set: the sound the game asks for most was heard 0 times in 121, and sounds
+in one pass cut each other off. The sound test compared the AY with the
+beeper at frame boundaries, where a short sound is over either way, and
+passed. The user heard it. Now a sound takes a free channel of three,
+sounds at once, and the first tick counts half a frame; and a test plays
+the game, follows each ask to its channel and times its volume. Effects
+the game waits for (the title's logos) go on one channel, freed first,
+or they sound two at once where the beeper played one after another.
+
+**Count an instruction when it has run, not when PC is at it.** An
+interrupt accepted with PC at an address returns there, so a loop that
+counts PC sightings counts that place twice. The pace test read a pass of
+0.02 frames that way, once the handler's timing moved.
 
 **Measure a cache's ceiling as what a cache could actually skip.** Half the
 drawing repeated from pass to pass, but only 2.6-4.9% of the time was in
