@@ -961,3 +961,103 @@ fn a_new_game_is_drawn_the_same() {
     let attrs = |s: &Pass| s.screen[0x1800..].to_vec();
     assert_ne!(attrs(&ay[0]), attrs(&ay[59]), "the game never got going");
 }
+
+// The replay cache's ceiling: the time spent in draw_picture calls that did
+// to the buffer exactly what the same call (its place in the pass, its
+// picture and its position) did the pass before, counted from the start of
+// the buffer being drawn, from three places in the recording on a 128K, keys
+// up, 300 passes each; and of that, the calls that ran none of the commands
+// that make a drawing depend on more than its picture and place: a sound, a
+// hook, a random choice, an animation counter (which writes into the
+// picture), a cell keeping the buffer's paper. A measure, not a check.
+#[test]
+#[ignore]
+fn how_much_a_picture_cache_could_save() {
+    if !have(&[RECORDING, MOVED, FAST, "roms/48.rom", "roms/128.rom"]) {
+        return;
+    }
+    let (draw, main_loop) = (
+        address(FAST_MAP, "draw_picture"),
+        address(FAST_MAP, "main_loop"),
+    );
+    let impure: Vec<u16> = [
+        "picture_sound",
+        "picture_hook",
+        "picture_random_jump",
+        "picture_random_set",
+        "picture_cycle",
+        "fast_cell_keep",
+    ]
+    .iter()
+    .map(|n| address(FAST_MAP, n))
+    .collect();
+    let buffers = |s: &Spectrum| {
+        (0xE200..0xF400u16)
+            .map(|a| s.bus.peek_raw(a))
+            .collect::<Vec<u8>>()
+    };
+    type Key = (u16, u16);
+    for frame in [20_000, 40_000, 60_000] {
+        let mut spec = on_a_128k_as(&moved_state_at(frame), Some((FAST, FAST_MAP)));
+        let (mut last, mut now): (Vec<(Key, Vec<(u16, u8)>)>, Vec<(Key, Vec<(u16, u8)>)>) =
+            (Vec::new(), Vec::new());
+        let (mut same, mut pure_same, mut pictures, mut passes) = (0u64, 0u64, 0u64, 0);
+        let mut open: Option<(u16, Key, u64, Vec<u8>, bool)> = None;
+        let t0 = spec.bus.total_t();
+        while passes < 300 {
+            let pc = spec.cpu.pc;
+            if pc == main_loop {
+                passes += 1;
+                last = std::mem::take(&mut now);
+            }
+            if open.is_none() && pc == draw {
+                let key = (
+                    u16::from(spec.cpu.b) << 8 | u16::from(spec.cpu.c),
+                    u16::from(spec.cpu.d) << 8 | u16::from(spec.cpu.e),
+                );
+                open = Some((spec.cpu.sp, key, spec.bus.total_t(), buffers(&spec), true));
+            }
+            if let Some(o) = open.as_mut() {
+                if impure.contains(&pc) {
+                    o.4 = false;
+                }
+            }
+            spec.step_instruction();
+            if let Some((sp, key, t, before, pure)) = open.take() {
+                if spec.cpu.sp == sp + 2 && spec.cpu.pc != draw {
+                    let spent = spec.bus.total_t() - t;
+                    pictures += spent;
+                    let base =
+                        u16::from_le_bytes([spec.bus.peek_raw(0x65C8), spec.bus.peek_raw(0x65C9)])
+                            - 0xE200;
+                    let cells: Vec<(u16, u8)> = before
+                        .iter()
+                        .zip(&buffers(&spec))
+                        .enumerate()
+                        .filter(|(_, (x, y))| x != y)
+                        .map(|(i, (_, y))| ((i as u16).wrapping_sub(base), *y))
+                        .collect();
+                    if last
+                        .get(now.len())
+                        .is_some_and(|(k, c)| *k == key && *c == cells)
+                    {
+                        same += spent;
+                        if pure {
+                            pure_same += spent;
+                        }
+                    }
+                    now.push((key, cells));
+                } else {
+                    open = Some((sp, key, t, before, pure));
+                }
+            }
+        }
+        let all = (spec.bus.total_t() - t0) as f64 / 100.0;
+        eprintln!(
+            "from frame {frame}: pictures {:.1}%; drawn as last pass {:.1}%, of which with none of those commands {:.1}%",
+            pictures as f64 / all,
+            same as f64 / all,
+            pure_same as f64 / all
+        );
+    }
+}
