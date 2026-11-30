@@ -27,7 +27,10 @@ different engine (a picture language drawn in character cells, no pacing, no
 what carried over and what did not, and the sound lessons. Pentagram, the
 third on Filmation, is the fourth: [references/pentagram.md](references/pentagram.md)
 has the algorithms for rooms where a few things move through a still pile,
-and how to test caches on states the recordings never reach. The Filmation scripts are in `assemblies/alien-8/` (gitignored, since
+and how to test caches on states the recordings never reach. Popeye, a cell
+engine like Trap Door's, is the fifth: [references/popeye.md](references/popeye.md)
+has the contention step that was worth most, an IM 2 table where no page was
+safe, and memory a recording never touched that was in use. The Filmation scripts are in `assemblies/alien-8/` (gitignored, since
 they carry the game's code) and work by swapping exact passages of its
 disassembly, so **they are a pattern to copy for each game, not a tool to run on
 another one**. A game with the same engine (Knight Lore shares about two thirds
@@ -128,6 +131,9 @@ These are the habits that caught nearly every mistake. Set them up first.
   contention by page. Profile before choosing what to change, and again after.
 - **Report negative results.** A change measured slower is written up and not
   kept (built behind a step number, not the default). Several were.
+- **Gate the commit on clippy.** Two Popeye commits went in with clippy
+  failing because the command didn't stop on its error: commit only if
+  `cargo clippy --all-targets -- -D warnings` prints nothing.
 
 ## The stages
 
@@ -260,6 +266,13 @@ return address the CPU pushed into the sprite, writes back DE (the two bytes the
 last POP read, which nothing touches between POPs) and returns through a jump it
 writes itself. Before a sprite's first POP, DE holds something else, so
 interrupts come back on at the end of its first row.
+
+**Untouched over the recording is not unused.** Popeye's IM 2 table first
+went in a run nothing touched over the whole recording; it was picture data
+the game drew a few seconds into play from another state. Check every new
+placement by playing on from several states with the keys up, and read any
+listing in full before deriving free memory from it (`code_map` stops at
+"N more not shown").
 
 **Put new code above $8000.** Free memory below it (the BASIC area, the
 printer buffer) is contended: Trap Door's first fast routines there lost 5.3%

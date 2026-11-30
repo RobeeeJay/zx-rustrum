@@ -263,6 +263,18 @@ Things that cost time on Jetpac:
 - **One comment per address.** A routine's description and a comment on its first
   instruction share an address, so writing the second replaces the first. Fold the
   line comment into the description.
+- **Check a name against the thing before writing it.** Popeye's four game
+  routines were first named for its characters, with a comment saying the
+  pictures had been looked at; they had not. Name a routine for what its code
+  does until the picture, the screen or a measurement says who it is. The
+  same for a claim like "the ZX81's generator": working the instructions
+  through for every seed gave 254, not the ZX81's 75.
+- **Read a listing in full.** `code_map` and the other listings stop at a
+  limit and say "N more not shown"; parsed as complete, Popeye's missing
+  blocks looked like 4.8K of untouched memory that was in fact read.
+- **The export names numbers.** `export_asm` writes any operand equal to a
+  label's address as that label, a count that happens to equal one included.
+  A rebuild that moves code has to find those (rebuild-for-128k, Popeye).
 - **Measure before writing a number.** Durations, scores and speeds in comments
   were wrong whenever they were worked out in the head (a delay loop was "four
   seconds", it is two; a laser was "1 to 8 steps", it is 16 to 23).
