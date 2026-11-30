@@ -23,7 +23,7 @@ all from the disassembly, byte for byte. The tests are
 | `moved.py` | the code out of contended memory, packed round what is read |
 | `ay_free.py` | the AY from an IM 2 interrupt, the menu's code moved to make room |
 | `fast.py` (`--step N`) | PUSH clear, compare first, cheaper cells |
-| `paced.py` | 5 frames a pass, the user's choice |
+| `paced.py` | 4 frames a pass, the user's choice (5 at first) |
 | `tap.py` (Alien 8's helpers) | `Popeye 128.tap` |
 | `snapshot.py` | a build standing where the recording starts |
 
@@ -46,8 +46,9 @@ The AY rows are with the second sound driver (three channels, each sound
 at once); the first was about 1% quicker and lost most short sounds. The
 PUSH clear and compare first rows were measured with the first.
 
-Paced at 5 frames, every pass begins 5 frames after the last under the 4x
-turbo, once the interrupt's handler is done. The
+Paced at 4 frames (5 at first), every pass begins 4 frames after the last
+under the 4x turbo, once the interrupt's handler is done, from a state in
+each of the recording's 15 rooms. The
 original takes 7.7 to 9.8 in play.
 
 ## Lessons That Apply to Any Game
@@ -119,6 +120,30 @@ sounds at once, and the first tick counts half a frame; and a test plays
 the game, follows each ask to its channel and times its volume. Effects
 the game waits for (the title's logos) go on one channel, freed first,
 or they sound two at once where the beeper played one after another.
+
+**A room cache was built and dropped.** The user saved a slow room; I
+measured that 59% of a pass went on pictures writing the same bytes every
+pass, and built a cache of the room's fixed blocks. It did not pay:
+
+- **Unchanged output is not cacheable.** Most of those pictures run a hook,
+  a counter or a random choice, inherit the cells' first byte from the
+  picture before, or keep the paper of what is beneath. Made exact, the
+  cache kept 16 of 128 block pictures, and the checks on the rest cost more
+  than it saved.
+- **The earlier measure was right.** The picture cache measure had already
+  named those rules, and I called it probably too strict before testing it.
+- **A cache's build pass is the slowest pass.** It runs on entering a room
+  and whenever an actor changes layer, and the worst pass sets the pace.
+  The worst passes went from 3.82 frames at 4x to 5.3.
+
+What did pay was measuring the worst pass in every room the recording
+visits. At 3.82 frames it showed that pace 4 held with no new code, and the
+user chose that.
+
+**Log what runs before decoding data structures by hand.** I decoded the
+room map statically and put the big pictures in layer 1. A log of every
+`draw_picture` call, with its caller and layer, showed they were in layer 2,
+which changed the whole design.
 
 **Count an instruction when it has run, not when PC is at it.** An
 interrupt accepted with PC at an address returns there, so a loop that

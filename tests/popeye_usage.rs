@@ -430,7 +430,7 @@ fn the_ay_build_plays_the_same_game_pass_for_pass() {
             for cell in &cells {
                 assert!(
                     b.glitch.contains(cell) && a.glitch.contains(cell),
-                    "from frame {frame}, pass {pass}: cell {cell:?} differs and is drawn from a character set"
+                    "from {frame}, pass {pass}: cell {cell:?} differs and is drawn from a character set"
                 );
             }
             glitches += cells.len();
@@ -917,16 +917,29 @@ const FAST_MAP: &str = "assemblies/popeye/out/fast.map";
 /// every screen cell but glitch cells (see Pass). Returns the glitch cells
 /// that differed.
 fn same_game(a: (&str, &str), b: (&str, &str), passes: usize) -> usize {
+    let states: Vec<(String, Spectrum)> = [20_000, 40_000, 60_000]
+        .iter()
+        .map(|&f| (format!("frame {f}"), moved_state_at(f)))
+        .collect();
+    same_game_from(&states, a, b, passes)
+}
+
+/// The same from each of `states`, named for the messages.
+fn same_game_from(
+    states: &[(String, Spectrum)],
+    a: (&str, &str),
+    b: (&str, &str),
+    passes: usize,
+) -> usize {
     let addrs: Vec<u16> = COMPARED.iter().flat_map(|&(lo, hi)| lo..hi).collect();
     let mut glitches = 0;
-    for frame in [20_000, 40_000, 60_000] {
-        let state = moved_state_at(frame);
-        let one = passes_of(on_a_128k_as(&state, Some(a)), a.1, passes);
-        let two = passes_of(on_a_128k_as(&state, Some(b)), b.1, passes);
+    for (frame, state) in states {
+        let one = passes_of(on_a_128k_as(state, Some(a)), a.1, passes);
+        let two = passes_of(on_a_128k_as(state, Some(b)), b.1, passes);
         for (pass, (x, y)) in one.iter().zip(&two).enumerate() {
             if let Some(i) = x.data.iter().zip(&y.data).position(|(p, q)| p != q) {
                 panic!(
-                    "from frame {frame}, pass {pass}: ${:04X} is ${:02X} in {} and ${:02X} in {}",
+                    "from {frame}, pass {pass}: ${:04X} is ${:02X} in {} and ${:02X} in {}",
                     addrs[i], x.data[i], a.0, y.data[i], b.0
                 );
             }
@@ -937,7 +950,7 @@ fn same_game(a: (&str, &str), b: (&str, &str), passes: usize) -> usize {
             for cell in &cells {
                 assert!(
                     x.glitch.contains(cell) && y.glitch.contains(cell),
-                    "from frame {frame}, pass {pass}: cell {cell:?} differs and is drawn from a character set"
+                    "from {frame}, pass {pass}: cell {cell:?} differs and is drawn from a character set"
                 );
             }
             glitches += cells.len();
@@ -1218,14 +1231,20 @@ fn the_paced_build_plays_the_same_game_as_the_fast_build() {
     eprintln!("600 passes the same; {glitches} glitch cells differed");
 }
 
-// The user's choice: no pass quicker than 5 frames. A pass begins on the
-// fifth interrupt after the last began, or at once if it took longer, so
-// under the turbo, where every pass is quicker, each begins 5 frames on; at 1x
-// a pass after a slow one begins part way through a frame, so it is held to
-// more than 4. From three places in the recording, keys up, 100 passes each.
+/// The pace paced.py was built with: no pass quicker than this many frames.
+const PACE: u64 = 4;
+
+// The user's choice: no pass quicker than PACE frames (5, then 4). A pass
+// begins on the PACE-th interrupt after the last began, or at once if it took
+// longer, so under the turbo, where every pass is quicker, each begins PACE
+// frames on; at 1x a pass after a slow one begins part way through a frame,
+// so it is held to more than PACE - 1. From the usual three places and a
+// state in each room the recording visits, keys up, 40 passes each: the worst
+// pass of the fast build in those rooms took 3.82 frames under the turbo,
+// which is what let the pace come down to 4.
 #[test]
 #[ignore]
-fn the_paced_build_holds_five_frames_a_pass() {
+fn the_paced_build_holds_its_pace() {
     if !have(&[RECORDING, MOVED, PACED, "roms/48.rom", "roms/128.rom"]) {
         return;
     }
@@ -1233,17 +1252,18 @@ fn the_paced_build_holds_five_frames_a_pass() {
     // next is the wait before a pass and the pass, and a pass after a long one
     // has no wait (measured there, a pass took 2.35 frames at 2x).
     let main_loop = address(PACED_MAP, "pace_go");
-    let states: Vec<Spectrum> = [20_000, 40_000, 60_000]
+    let mut states: Vec<Spectrum> = [20_000, 40_000, 60_000]
         .iter()
         .map(|&f| moved_state_at(f))
         .collect();
+    states.extend(room_states().into_iter().map(|(_, _, s)| s));
     for turbo in [1u32, 2, 4] {
         let (mut all, mut starts) = (Vec::new(), Vec::new());
         for state in &states {
             let mut spec = on_a_128k_as(state, Some((PACED, PACED_MAP)));
             spec.bus.turbo = turbo;
             let (mut last, mut n) = (None, 0);
-            while n < 101 {
+            while n < 41 {
                 let t = spec.bus.total_t();
                 if ran(&mut spec, main_loop) {
                     if let Some(l) = last {
@@ -1262,23 +1282,24 @@ fn the_paced_build_holds_five_frames_a_pass() {
             all[all.len() / 2]
         );
         assert!(
-            quickest > 4.0,
+            quickest > (PACE - 1) as f64,
             "a pass took {quickest:.2} frames at {turbo}x"
         );
-        // Under the turbo every pass begins in the frame five after the
-        // last began, once the interrupt's handler is done: 330 T-states into
-        // it as a rule, 3,925 at most, as the handler walks the cycles of
-        // three channels' sounds. So a pass takes 5 frames give or take a
-        // handler (4.96 to 5.05), and never drifts.
+        // Under the turbo every pass begins in the frame PACE after the last
+        // began, once the interrupt's handler is done: 330 T-states into it
+        // as a rule, 3,925 at most, as the handler walks three channels'
+        // sounds. So a pass takes PACE frames give or take a handler, and
+        // never drifts.
         if turbo == 4 {
             let off: Vec<_> = starts
                 .iter()
-                .filter(|&&(f, t)| f != 5 || t > 5_000)
+                .filter(|&&(f, t)| f != PACE || t > 5_000)
                 .collect();
             assert!(
                 off.is_empty(),
-                "at 4x {} passes began elsewhere than early in the fifth frame on, the first (frames on, T-state) {:?}",
+                "at 4x {} of {} passes began elsewhere than early in the frame {PACE} on, the first (frames on, T-state) {:?}",
                 off.len(),
+                starts.len(),
                 off.first()
             );
         }
@@ -1401,4 +1422,119 @@ fn every_sound_the_game_asks_for_is_heard() {
         taken * 50 <= heard,
         "{taken} of {heard} sounds heard were cut off by another"
     );
+}
+
+const SLOW: &str = "assemblies/popeye/slow-popeye.szx";
+
+// The room the user saved as slow (slow-popeye.szx, saved from the paced
+// build at 5 frames, whose code differs from this build's only in the pace):
+// frames a pass at 1x and 4x, and a pass in its parts at 1x. Two thirds of
+// it went on drawing the room's blocks and actors into the buffer, about 540
+// T-states a cell. A measure.
+#[test]
+#[ignore]
+fn what_makes_the_slow_room_slow() {
+    if !have(&[SLOW, PACED, "roms/128.rom"]) {
+        return;
+    }
+    let load = |turbo: u32| {
+        let mut spec = Spectrum::with_model(Model::Spectrum128);
+        spec.load_rom(&std::fs::read("roms/128.rom").unwrap());
+        zx_rustrum::szx::load(&mut spec, &std::fs::read(SLOW).unwrap()).unwrap();
+        spec.bus.turbo = turbo;
+        spec
+    };
+    let pace_go = address(PACED_MAP, "pace_go");
+    for turbo in [1u32, 4] {
+        let mut spec = load(turbo);
+        let (mut starts, end) = (Vec::new(), spec.bus.frame + 300);
+        while spec.bus.frame < end {
+            let t = spec.bus.total_t();
+            if ran(&mut spec, pace_go) {
+                starts.push(t);
+            }
+        }
+        let mut f: Vec<f64> = starts
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as f64 / 70_908.0)
+            .collect();
+        f.sort_by(f64::total_cmp);
+        eprintln!(
+            "turbo {turbo}: {} passes in 300 frames, {:.2} to {:.2} frames a pass",
+            starts.len(),
+            f[0],
+            f[f.len() - 1]
+        );
+    }
+    // A pass in its parts at 1x: each mark is where the next part starts,
+    // counted when its instruction runs (an interrupt taken there would go to
+    // the IM 2 vector instead).
+    let marks = [
+        "clear_buffer",
+        "draw_room",
+        "draw_room_actor_row",
+        "show_buffer",
+        "run_actors",
+        "main_loop_timers",
+        "pace_go",
+    ];
+    let at: Vec<u16> = marks.iter().map(|m| address(PACED_MAP, m)).collect();
+    let mut spec = load(1);
+    let (mut phase, mut since, mut took, mut passes) = (None::<usize>, 0u64, [0u64; 6], 0);
+    let end = spec.bus.frame + 300;
+    while spec.bus.frame < end {
+        let t = spec.bus.total_t();
+        let next = phase.map_or(0, |p| p + 1);
+        let here = spec.cpu.pc == at[next];
+        spec.step_instruction();
+        if here && spec.cpu.pc != 0xA7A7 {
+            if let Some(p) = phase {
+                took[p] += t - since;
+            }
+            since = t;
+            phase = if next == at.len() - 1 {
+                passes += 1;
+                None
+            } else {
+                Some(next)
+            };
+        }
+    }
+    let all: u64 = took.iter().sum();
+    for (m, t) in marks.iter().zip(took) {
+        eprintln!(
+            "{m:20} {:7.0} T-states a pass, {:5.1}%",
+            t as f64 / passes as f64,
+            t as f64 * 100.0 / all as f64
+        );
+    }
+}
+
+/// A state in each room the recording visits, at the start of a pass, on a
+/// 48K in the moved build: the first frame 200 on from where its map pointer
+/// ($65C2) was first seen, the title's $0000 left out.
+fn room_states() -> Vec<(u16, usize, Spectrum)> {
+    let mut first: std::collections::BTreeMap<u16, usize> = Default::default();
+    replay_from(Some(MOVED), &mut |s, f| {
+        let room = u16::from(s.bus.peek_raw(0x65C2)) | u16::from(s.bus.peek_raw(0x65C3)) << 8;
+        if room != 0 {
+            first.entry(room).or_insert(f);
+        }
+    });
+    let wanted: std::collections::BTreeMap<usize, u16> =
+        first.iter().map(|(r, f)| (f + 200, *r)).collect();
+    let mut out = Vec::new();
+    replay_from(Some(MOVED), &mut |s, f| {
+        if let Some(r) = wanted.get(&f) {
+            out.push((*r, f, s.clone()));
+        }
+    });
+    let main_loop = address(MOVED_MAP, "main_loop");
+    for (_, _, spec) in &mut out {
+        spec.bus.playback = None;
+        while spec.cpu.pc != main_loop {
+            spec.step_instruction();
+        }
+    }
+    out
 }

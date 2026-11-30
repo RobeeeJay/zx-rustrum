@@ -322,6 +322,15 @@ original's quickest pass was 5.2 frames; Alien 8 used 5, then 4 once the banked
 build's busy rooms were being held as well. The user decides the number; offer
 `--pace=N` to try one. This is the build for the emulator's CPU turbo.
 
+**Choose the pace from the worst pass in every room, not the median.** A pass
+over the pace is simply late, so the slowest room sets what can be held. Take
+a state in each room the recording visits (the room's map pointer changing
+says where) and measure the worst of 20-40 passes at 4x. On Popeye that was
+3.82 frames, which let the pace come from 5 to 4 with no new code. Any speed-up
+meant to lower the pace has to lower that worst pass: Popeye's room cache made
+the median quicker and the worst pass slower, since building the cache on
+entering a room is itself the slowest pass ([references/popeye.md](references/popeye.md)).
+
 **Measure speed standing still, never walking.** With keys changing on a frame
 schedule, a faster build covers more ground in the same frames, goes through
 doors, and a room change costs more than a pass: on Knight Lore a walk said
