@@ -997,10 +997,10 @@ fn how_much_a_picture_cache_could_save() {
             .collect::<Vec<u8>>()
     };
     type Key = (u16, u16);
+    type Calls = Vec<(Key, Vec<(u16, u8)>)>;
     for frame in [20_000, 40_000, 60_000] {
         let mut spec = on_a_128k_as(&moved_state_at(frame), Some((FAST, FAST_MAP)));
-        let (mut last, mut now): (Vec<(Key, Vec<(u16, u8)>)>, Vec<(Key, Vec<(u16, u8)>)>) =
-            (Vec::new(), Vec::new());
+        let (mut last, mut now): (Calls, Calls) = (Vec::new(), Vec::new());
         let (mut same, mut pure_same, mut pictures, mut passes) = (0u64, 0u64, 0u64, 0);
         let mut open: Option<(u16, Key, u64, Vec<u8>, bool)> = None;
         let t0 = spec.bus.total_t();
