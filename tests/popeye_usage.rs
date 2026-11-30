@@ -1061,3 +1061,45 @@ fn how_much_a_picture_cache_could_save() {
         );
     }
 }
+
+// Frames a pass for the fast build at 1x, 2x and 4x the CPU's speed, from
+// three places in the recording, keys up, 100 passes each: the quickest, the
+// median and the slowest. For choosing the pace. A measure, not a check.
+#[test]
+#[ignore]
+fn frames_a_pass() {
+    if !have(&[RECORDING, MOVED, FAST, "roms/48.rom", "roms/128.rom"]) {
+        return;
+    }
+    let main_loop = address(FAST_MAP, "main_loop");
+    let states: Vec<Spectrum> = [20_000, 40_000, 60_000]
+        .iter()
+        .map(|&f| moved_state_at(f))
+        .collect();
+    for turbo in [1u32, 2, 4] {
+        let mut all = Vec::new();
+        for state in &states {
+            let mut spec = on_a_128k_as(state, Some((FAST, FAST_MAP)));
+            spec.bus.turbo = turbo;
+            let (mut last, mut n) = (None, 0);
+            while n < 101 {
+                if spec.cpu.pc == main_loop {
+                    let t = spec.bus.total_t();
+                    if let Some(l) = last {
+                        all.push((t - l) as f64 / 70_908.0);
+                    }
+                    last = Some(t);
+                    n += 1;
+                }
+                spec.step_instruction();
+            }
+        }
+        all.sort_by(f64::total_cmp);
+        eprintln!(
+            "turbo {turbo}: quickest {:.2}, median {:.2}, slowest {:.2} frames a pass",
+            all[0],
+            all[all.len() / 2],
+            all[all.len() - 1]
+        );
+    }
+}
