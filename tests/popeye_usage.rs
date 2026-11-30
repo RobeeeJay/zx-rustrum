@@ -1103,3 +1103,74 @@ fn frames_a_pass() {
         );
     }
 }
+
+const PACED: &str = "assemblies/popeye/out/paced.bin";
+const PACED_MAP: &str = "assemblies/popeye/out/paced.map";
+
+// Pacing only waits: the paced build plays the same game as the fast build,
+// pass for pass, 200 passes from each of three places.
+#[test]
+#[ignore]
+fn the_paced_build_plays_the_same_game_as_the_fast_build() {
+    if !have(&[RECORDING, MOVED, FAST, PACED, "roms/48.rom", "roms/128.rom"]) {
+        return;
+    }
+    let glitches = same_game((FAST, FAST_MAP), (PACED, PACED_MAP), 200);
+    eprintln!("600 passes the same; {glitches} glitch cells differed");
+}
+
+// The user's choice: no pass quicker than 5 frames. A pass begins on the
+// fifth interrupt after the last began, or at once if it took longer, so
+// under the turbo, where every pass is quicker, each takes exactly 5; at 1x
+// a pass after a slow one begins part way through a frame, so it is held to
+// more than 4. From three places in the recording, keys up, 100 passes each.
+#[test]
+#[ignore]
+fn the_paced_build_holds_five_frames_a_pass() {
+    if !have(&[RECORDING, MOVED, PACED, "roms/48.rom", "roms/128.rom"]) {
+        return;
+    }
+    // Measured where a pass begins, after the wait: from one main_loop to the
+    // next is the wait before a pass and the pass, and a pass after a long one
+    // has no wait (measured there, a pass took 2.35 frames at 2x).
+    let main_loop = address(PACED_MAP, "pace_go");
+    let states: Vec<Spectrum> = [20_000, 40_000, 60_000]
+        .iter()
+        .map(|&f| moved_state_at(f))
+        .collect();
+    for turbo in [1u32, 2, 4] {
+        let mut all = Vec::new();
+        for state in &states {
+            let mut spec = on_a_128k_as(state, Some((PACED, PACED_MAP)));
+            spec.bus.turbo = turbo;
+            let (mut last, mut n) = (None, 0);
+            while n < 101 {
+                if spec.cpu.pc == main_loop {
+                    let t = spec.bus.total_t();
+                    if let Some(l) = last {
+                        all.push((t - l) as f64 / 70_908.0);
+                    }
+                    last = Some(t);
+                    n += 1;
+                }
+                spec.step_instruction();
+            }
+        }
+        all.sort_by(f64::total_cmp);
+        let (quickest, slowest) = (all[0], all[all.len() - 1]);
+        eprintln!(
+            "turbo {turbo}: quickest {quickest:.2}, median {:.2}, slowest {slowest:.2}",
+            all[all.len() / 2]
+        );
+        assert!(
+            quickest > 4.0,
+            "a pass took {quickest:.2} frames at {turbo}x"
+        );
+        if turbo == 4 {
+            assert!(
+                all.iter().all(|f| (f - 5.0).abs() < 0.05),
+                "at 4x a pass took from {quickest:.2} to {slowest:.2} frames"
+            );
+        }
+    }
+}
