@@ -263,6 +263,12 @@ const MOVED_BIN: &str = "assemblies/popeye/out/moved.bin";
 /// paged, the paging locked, memory and CPU as they were. With `ay`, the AY
 /// build's bytes where it differs from the moved build's, and its IM 2.
 fn on_a_128k(state: &Spectrum, ay: bool) -> Spectrum {
+    on_a_128k_as(state, if ay { Some((AY, AY_MAP)) } else { None })
+}
+
+/// The same, with any build that has the AY's interrupt: its bytes where it
+/// differs from the moved build's, and its IM 2.
+fn on_a_128k_as(state: &Spectrum, build: Option<(&str, &str)>) -> Spectrum {
     let mut spec = Spectrum::with_model(Model::Spectrum128);
     spec.load_rom(&std::fs::read("roms/128.rom").unwrap());
     spec.bus.write_paging(0x30);
@@ -270,17 +276,17 @@ fn on_a_128k(state: &Spectrum, ay: bool) -> Spectrum {
         spec.bus.poke(a, state.bus.peek_raw(a));
     }
     spec.cpu = state.cpu.clone();
-    if ay {
+    if let Some((bin, map)) = build {
         let (old, new) = (
             std::fs::read(MOVED_BIN).unwrap(),
-            std::fs::read(AY).unwrap(),
+            std::fs::read(bin).unwrap(),
         );
         for (i, (o, n)) in old.iter().zip(&new).enumerate() {
             if o != n {
                 spec.bus.poke(0x5B00 + i as u16, *n);
             }
         }
-        spec.cpu.i = (address(AY_MAP, "ay_table") >> 8) as u8;
+        spec.cpu.i = (address(map, "ay_table") >> 8) as u8;
         spec.cpu.im = 2;
     }
     spec
@@ -700,4 +706,258 @@ fn how_fast_on_a_128k() {
         ay.push(count(on_a_128k(&state, true), AY_MAP));
     }
     eprintln!("moved, beeper: {beeper:?}\nAY free:       {ay:?}");
+}
+
+/// Labels by address from a map, main image only.
+fn labels(map: &str) -> Vec<(u16, String)> {
+    let mut v: Vec<(u16, String)> = std::fs::read_to_string(map)
+        .unwrap()
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (n, a) = (f.next()?, f.next()?);
+            if f.next().is_some() {
+                return None;
+            }
+            Some((
+                u16::from_str_radix(a.strip_prefix('$')?, 16).ok()?,
+                n.to_string(),
+            ))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+// Where the AY build's time goes, from three places in the recording on a
+// 128K, keys up, 1,000 frames each: T-states charged to the label each
+// instruction ran under, the top 30. A measure, not a check.
+#[test]
+#[ignore]
+fn profile_the_ay_build() {
+    if !have(&[RECORDING, MOVED, AY, "roms/48.rom", "roms/128.rom"]) {
+        return;
+    }
+    let names = labels(AY_MAP);
+    let mut spent: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut total = 0u64;
+    for frame in [20_000, 40_000, 60_000] {
+        let mut spec = on_a_128k(&moved_state_at(frame), true);
+        let end = spec.bus.frame + 1_000;
+        while spec.bus.frame < end {
+            let (pc, t) = (spec.cpu.pc, spec.bus.total_t());
+            spec.step_instruction();
+            let dt = spec.bus.total_t() - t;
+            total += dt;
+            let name = names
+                .iter()
+                .rev()
+                .find(|(a, _)| *a <= pc)
+                .map_or("?".to_string(), |x| x.1.clone());
+            *spent
+                .entry(if pc < 0x4000 { "ROM".into() } else { name })
+                .or_default() += dt;
+        }
+    }
+    let mut v: Vec<_> = spent.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    for (n, t) in v.iter().take(30) {
+        eprintln!("{:6.2}%  {n}", *t as f64 * 100.0 / total as f64);
+    }
+}
+
+// How much of a pass the background takes: draw_room's three layers of
+// blocks (draw_room's entry to draw_room_actor_row) against its actors and
+// the rest of the pass. A measure, not a check.
+#[test]
+#[ignore]
+fn how_much_is_background() {
+    if !have(&[RECORDING, MOVED, AY, "roms/48.rom", "roms/128.rom"]) {
+        return;
+    }
+    let (draw, actors, main_loop) = (
+        address(AY_MAP, "draw_room"),
+        address(AY_MAP, "draw_room_actor_row"),
+        address(AY_MAP, "main_loop"),
+    );
+    for frame in [20_000, 40_000, 60_000] {
+        let mut spec = on_a_128k(&moved_state_at(frame), true);
+        let end = spec.bus.frame + 1_000;
+        let (mut layers, mut total, mut since, mut in_layers, mut passes) =
+            (0u64, 0u64, 0u64, false, 0);
+        let t0 = spec.bus.total_t();
+        while spec.bus.frame < end {
+            let pc = spec.cpu.pc;
+            if pc == draw {
+                in_layers = true;
+                since = spec.bus.total_t();
+            }
+            if pc == actors && in_layers {
+                in_layers = false;
+                layers += spec.bus.total_t() - since;
+            }
+            if pc == main_loop {
+                passes += 1;
+            }
+            spec.step_instruction();
+        }
+        total += spec.bus.total_t() - t0;
+        eprintln!(
+            "from frame {frame}: {passes} passes, the layers {:.1}% of the time",
+            layers as f64 * 100.0 / total as f64
+        );
+    }
+}
+
+const FAST: &str = "assemblies/popeye/out/fast.bin";
+const FAST_MAP: &str = "assemblies/popeye/out/fast.map";
+
+/// Two builds, pass for pass, from three places in the recording carried onto
+/// a 128K, keys up: every byte of the game's data the same at every pass, and
+/// every screen cell but glitch cells (see Pass). Returns the glitch cells
+/// that differed.
+fn same_game(a: (&str, &str), b: (&str, &str), passes: usize) -> usize {
+    let addrs: Vec<u16> = COMPARED.iter().flat_map(|&(lo, hi)| lo..hi).collect();
+    let mut glitches = 0;
+    for frame in [20_000, 40_000, 60_000] {
+        let state = moved_state_at(frame);
+        let one = passes_of(on_a_128k_as(&state, Some(a)), a.1, passes);
+        let two = passes_of(on_a_128k_as(&state, Some(b)), b.1, passes);
+        for (pass, (x, y)) in one.iter().zip(&two).enumerate() {
+            if let Some(i) = x.data.iter().zip(&y.data).position(|(p, q)| p != q) {
+                panic!(
+                    "from frame {frame}, pass {pass}: ${:04X} is ${:02X} in {} and ${:02X} in {}",
+                    addrs[i], x.data[i], a.0, y.data[i], b.0
+                );
+            }
+            let cells: std::collections::BTreeSet<(usize, usize)> = (0..x.screen.len())
+                .filter(|&i| x.screen[i] != y.screen[i])
+                .map(cell_of)
+                .collect();
+            for cell in &cells {
+                assert!(
+                    x.glitch.contains(cell) && y.glitch.contains(cell),
+                    "from frame {frame}, pass {pass}: cell {cell:?} differs and is drawn from a character set"
+                );
+            }
+            glitches += cells.len();
+        }
+    }
+    glitches
+}
+
+// The fast build (fast.py) plays the same game as the AY build it was made
+// from, pass for pass, 200 passes from each of three places.
+#[test]
+#[ignore]
+fn the_fast_build_plays_the_same_game_as_the_ay_build() {
+    if !have(&[RECORDING, MOVED, AY, FAST, "roms/48.rom", "roms/128.rom"]) {
+        return;
+    }
+    let glitches = same_game((AY, AY_MAP), (FAST, FAST_MAP), 200);
+    eprintln!("600 passes the same; {glitches} glitch cells differed");
+}
+
+// How fast each build with the AY is: passes of the main loop in 1,000 frames
+// from three places in the recording, on a 128K, keys up. A measure.
+#[test]
+#[ignore]
+fn how_fast_the_ay_builds_are() {
+    if !have(&[RECORDING, MOVED, AY, FAST, "roms/48.rom", "roms/128.rom"]) {
+        return;
+    }
+    let count = |mut spec: Spectrum, map: &str| {
+        let main_loop = address(map, "main_loop");
+        let end = spec.bus.frame + 1_000;
+        let mut passes = 0;
+        while spec.bus.frame < end {
+            if spec.cpu.pc == main_loop {
+                passes += 1;
+            }
+            spec.step_instruction();
+        }
+        passes
+    };
+    let states: Vec<Spectrum> = [20_000, 40_000, 60_000]
+        .iter()
+        .map(|&f| moved_state_at(f))
+        .collect();
+    for (name, build) in [("AY free", (AY, AY_MAP)), ("fast", (FAST, FAST_MAP))] {
+        let counts: Vec<usize> = states
+            .iter()
+            .map(|s| count(on_a_128k_as(s, Some(build)), build.1))
+            .collect();
+        eprintln!("{name}: {counts:?}");
+    }
+}
+
+// A new game is drawn the same: from the menu at the recording's first
+// frame, S pressed, the AY build and the fast build pass for pass, 60
+// passes. The fast build's show leaves a cell alone when it is the same in
+// both buffers, and new_game clears both: this is the pass where the
+// screen still has the menu's attributes, which only the show after the
+// clear puts right.
+#[test]
+#[ignore]
+fn a_new_game_is_drawn_the_same() {
+    if !have(&[RECORDING, MOVED, AY, FAST, "roms/48.rom", "roms/128.rom"]) {
+        return;
+    }
+    let mut kept = None;
+    replay_from(Some(MOVED), &mut |s, f| {
+        if f == 0 {
+            kept = Some(s.clone());
+        }
+    });
+    let mut state = kept.unwrap();
+    state.bus.playback = None;
+    // PC and the stack's return addresses moved by the labels both maps
+    // share: the menu's code is somewhere else in the AY builds.
+    let (old, _) = (labels(MOVED_MAP), ());
+    let run = |build: (&str, &str)| {
+        let mut spec = on_a_128k_as(&state, Some(build));
+        let new = labels(build.1);
+        let moved = |w: u16| -> u16 {
+            if w < 0x5B00 {
+                return w;
+            }
+            let (base, name) = old.iter().rev().find(|(a, _)| *a <= w).unwrap();
+            new.iter()
+                .find(|(_, n)| n == name)
+                .map_or(w, |(to, _)| to + (w - base))
+        };
+        for at in (spec.cpu.sp..0x6385).step_by(2) {
+            let w = moved(u16::from_le_bytes([
+                spec.bus.peek_raw(at),
+                spec.bus.peek_raw(at + 1),
+            ]));
+            spec.bus.poke(at, w as u8);
+            spec.bus.poke(at + 1, (w >> 8) as u8);
+        }
+        spec.cpu.pc = moved(spec.cpu.pc);
+        // The menu's ay_start put IM 2 in for a game; at the menu it is still
+        // IM 1 with the ROM's handler, as the recording had it.
+        spec.cpu.im = 1;
+        spec.bus.keys[1] &= !0x02;
+        let release = spec.bus.frame + 10;
+        while spec.bus.frame < release {
+            spec.step_instruction();
+        }
+        spec.bus.keys[1] |= 0x02;
+        passes_of(spec, build.1, 60)
+    };
+    let (ay, fast) = (run((AY, AY_MAP)), run((FAST, FAST_MAP)));
+    for (pass, (a, b)) in ay.iter().zip(&fast).enumerate() {
+        assert_eq!(a.data, b.data, "pass {pass}: the game's data differs");
+        if let Some(i) = a.screen.iter().zip(&b.screen).position(|(x, y)| x != y) {
+            let cell = cell_of(i);
+            assert!(
+                a.glitch.contains(&cell) && b.glitch.contains(&cell),
+                "pass {pass}: screen byte ${:04X} (cell {cell:?}) differs",
+                0x4000 + i
+            );
+        }
+    }
+    let attrs = |s: &Pass| s.screen[0x1800..].to_vec();
+    assert_ne!(attrs(&ay[0]), attrs(&ay[59]), "the game never got going");
 }
