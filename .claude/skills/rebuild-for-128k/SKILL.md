@@ -121,6 +121,12 @@ These are the habits that caught nearly every mistake. Set them up first.
 - **Every test checked against the bug.** Put the fault in, watch the test fail
   with a message that says why, take it out. Do it for every change; a test that
   has never failed has not been shown to test anything.
+- **Count an instruction when it has run, not when PC is at it.** An
+  interrupt accepted with PC at an address returns there, so a harness that
+  counts PC sightings counts that place twice. Popeye's pace test read a
+  pass of 0.02 frames (the handler's 1,276 T-states) once the handler's
+  timing moved. Step, then check SP is unchanged (for an instruction that
+  leaves it alone) or PC moved on to the next instruction.
 - **Say which speed a measure ran at.** Read the test for its turbo rather
   than remembering it: Pentagram's tables said turbo 4 for days and were at
   1x.
@@ -237,6 +243,10 @@ game runs faster while sound plays, since the sound's time is now the game's.
   rumble before every message, a bonus counted a point at a time. Freed from
   the beeper, each effect cuts off the one before it. Find every call of the
   effect routine inside a loop, and make those wait for the effect to end.
+  With more than one channel, put the waited effects on one channel, freed
+  first: Popeye's title logos each found a free channel and sounded two at
+  once for most of the title, since the AY's count runs up to a frame past
+  the wait's.
 - **An effect shorter than about half a frame barely sounds** when the handler
   works a frame at a time, and a wait that ends at an interrupt snaps to the
   frame. Where the timing matters, time the wait in T-states. Start each
@@ -460,7 +470,9 @@ $0556 with ROM 1 paged.
   fastload and once at the ROM's speed, stopping at the game's start: the main
   image, every bank as far as the game uses it, SP, $7FFD and a silent AY must
   match the start snapshot, the screen must be the loading screen, and the same
-  menu must be drawn 400 frames later.
+  menu must be drawn 400 frames later, with both machines at the same
+  turbo: the title's effects are timed by the CPU, so a 4x load against a 1x
+  start matched Popeye's menu only by chance.
   Take every length compared from the snapshot or the assembler, never from the
   tape's blocks: a block cut short then compares short and passes.
 - **Check that Fastload was fast, and check it under the CPU turbo.** A block
