@@ -44,6 +44,13 @@ kills it, but a server started some other way is not in its pid file: check
 `ZXRS_MCP_DIR` to nothing: `mcp_call.py` then works in the current directory and
 leaves a file called `id` in the repository.
 
+A call with no server reading the fifo used to block for ever, timeout or not:
+a build once waited two and a half hours on a server a previous command had
+stopped. `mcp_call.py` now refuses at once (`NoServer`) when the server in
+`server.pid` is not running. Don't end a command with `stop` on the same server
+the next command needs, and start a server of its own for anything that loads
+a recording (it resets the record of what ran).
+
 Rebuild with `cargo build --release` and relaunch the app after any change to the
 emulator itself, as the project's CLAUDE.md asks.
 

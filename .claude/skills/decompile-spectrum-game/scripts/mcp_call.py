@@ -18,7 +18,28 @@ import base64
 DIR = os.environ.get("ZXRS_MCP_DIR", os.path.join(os.environ.get("TMPDIR", "/tmp"), "zxrs-mcp"))
 
 
+class NoServer(RuntimeError):
+    """No server is reading the fifo in DIR."""
+
+
+def server_alive():
+    """The pid in DIR/server.pid, if that process is running, else None."""
+    try:
+        pid = int(open(os.path.join(DIR, "server.pid")).read())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
 def call(tool, args=None, method=None, timeout=600):
+    # Without a server reading the fifo, opening it to write blocks for ever,
+    # which no timeout covers: a build once sat for two and a half hours on a
+    # server that had been stopped. So the server is looked for first, and
+    # the fifo opened without blocking, which fails at once with no reader.
+    if server_alive() is None:
+        raise NoServer(f"no MCP server is running in {DIR}: start one with "
+                       f"mcp_server.sh start {DIR}")
     idf = os.path.join(DIR, "id")
     n = int(open(idf).read()) + 1 if os.path.exists(idf) else 1
     open(idf, "w").write(str(n))
@@ -32,7 +53,13 @@ def call(tool, args=None, method=None, timeout=600):
     # Read on from where the log stood: rereading it whole every call makes a
     # long session slower and slower.
     start = os.path.getsize(log)
-    with open(os.path.join(DIR, "in.fifo"), "w") as f:
+    try:
+        fd = os.open(os.path.join(DIR, "in.fifo"), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as e:
+        raise NoServer(f"nothing is reading {DIR}/in.fifo ({e.strerror}): the server "
+                       f"has gone; start one with mcp_server.sh start {DIR}") from e
+    with os.fdopen(fd, "w") as f:
+        os.set_blocking(fd, True)
         f.write(json.dumps(msg) + "\n")
     began = time.time()
     with open(log) as f:
@@ -68,6 +95,8 @@ def call(tool, args=None, method=None, timeout=600):
                 if result.get("isError"):
                     out.append("(isError)")
                 return "\n".join(out)
+    if server_alive() is None:
+        raise NoServer(f"the MCP server in {DIR} stopped before it answered")
     return "TIMEOUT"
 
 

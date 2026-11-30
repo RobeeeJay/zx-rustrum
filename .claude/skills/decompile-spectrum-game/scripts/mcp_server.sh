@@ -17,6 +17,9 @@ start)
         echo "a server is already running (pid $(cat "$dir/server.pid")): stop it first" >&2
         exit 1
     fi
+    # One that died leaves its holder holding the fifo open, which would keep
+    # a new server from ever seeing end-of-file: that goes too.
+    [ -f "$dir/holder.pid" ] && kill "$(cat "$dir/holder.pid")" 2>/dev/null || true
     [ -p "$dir/in.fifo" ] || mkfifo "$dir/in.fifo"
     : > "$dir/out.log"
     rm -f "$dir/id"
@@ -32,6 +35,9 @@ stop)
     # once it next read; killing it as well means stop has stopped it.
     kill "$(cat "$dir/holder.pid")" 2>/dev/null || true
     kill "$(cat "$dir/server.pid")" 2>/dev/null || true
+    # Gone with them, so a later start or call can't take a pid the system
+    # has since given to something else for a server.
+    rm -f "$dir/holder.pid" "$dir/server.pid"
     echo stopped
     ;;
 *)
