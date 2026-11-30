@@ -760,7 +760,7 @@ fn profile_the_ay_build() {
         }
     }
     let mut v: Vec<_> = spent.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
     for (n, t) in v.iter().take(30) {
         eprintln!("{:6.2}%  {n}", *t as f64 * 100.0 / total as f64);
     }
