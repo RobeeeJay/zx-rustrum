@@ -132,8 +132,12 @@ fn starts_as_the_image_does(tape: Spectrum) {
         (STACK_TOP, 0x5C3A, 0x10, false),
         "SP, IY, $7FFD and interrupts as the game starts"
     );
-    // And from there the same game: the menu after 400 frames.
-    let (mut tape, mut direct) = (tape, started_directly());
+    // And from there the same game: the menu after 400 frames, at the same
+    // speed, since the title's effects are timed by the CPU and the frames
+    // by the clock: at 4x the image started at 1x is somewhere else by then.
+    let mut direct = started_directly();
+    direct.bus.turbo = tape.bus.turbo;
+    let mut tape = tape;
     let t = tape.bus.model.frame_t();
     for _ in 0..400 {
         tape.run(t);
