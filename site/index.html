@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZX-Rustrum</title>
+<meta name="description" content="A ZX Spectrum and ZX81 emulator for watching how games work: a bus-cycle-timed Z80 checked against a real 48K, and debugging windows you can drag onto a second monitor.">
+<meta property="og:title" content="ZX-Rustrum">
+<meta property="og:description" content="A ZX Spectrum and ZX81 emulator for watching how games work.">
+<meta property="og:image" content="logo.png">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<style>
+:root {
+  /* The Spectrum's own palette, used sparingly: its blue for links and
+     actions, its red for marks. The ground is a grey with a little blue in
+     it, so it sits with the blue rather than against it. */
+  --ground: #ECEDF1;
+  --surface: #FFFFFF;
+  --sunk: #E1E3EA;
+  --ink: #0B0C14;
+  --muted: #4A4E5E;
+  --line: #C9CCD8;
+  --accent: #0000D7;
+  --accent-ink: #FFFFFF;
+  --mark: #D70000;
+  --bezel: #1A1B22;
+  --display: "Bricolage Grotesque", "Helvetica Neue", Arial, sans-serif;
+  --body: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ground: #000000;
+    --surface: #0F1018;
+    --sunk: #171926;
+    --ink: #F1F2F6;
+    --muted: #A2A6B8;
+    --line: #2A2D3E;
+    --accent: #6F7CFF;
+    --accent-ink: #000000;
+    --mark: #FF5A5A;
+    --bezel: #22242F;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --ground: #000000;
+  --surface: #0F1018;
+  --sunk: #171926;
+  --ink: #F1F2F6;
+  --muted: #A2A6B8;
+  --line: #2A2D3E;
+  --accent: #6F7CFF;
+  --accent-ink: #000000;
+  --mark: #FF5A5A;
+  --bezel: #22242F;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: 400 1.0625rem/1.6 var(--body);
+}
+a { color: var(--accent); text-underline-offset: 0.18em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
+code { font: 500 0.9em var(--mono); background: var(--sunk); padding: 0.05em 0.35em; border-radius: 3px; }
+h1, h2, h3 { font-family: var(--display); line-height: 1.1; text-wrap: balance; margin: 0; }
+h2 { font-size: clamp(1.75rem, 4vw, 2.5rem); font-weight: 800; letter-spacing: -0.015em; }
+h3 { font-size: 1.25rem; font-weight: 700; }
+p { margin: 0; }
+
+.wrap { width: 100%; max-width: 72rem; margin: 0 auto; padding: 0 16px; }
+@media (min-width: 640px) { .wrap { padding: 0 32px; } }
+
+/* The four stripes of the mark, once, under the header. */
+.stripes { display: grid; grid-template-rows: repeat(4, 4px); }
+.stripes span:nth-child(1) { background: #FF0000; }
+.stripes span:nth-child(2) { background: #FFF200; }
+.stripes span:nth-child(3) { background: #00FF22; }
+.stripes span:nth-child(4) { background: #0000FF; }
+
+header.top { background: var(--ground); }
+header.top .wrap { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-top: 14px; padding-bottom: 14px; }
+.brand { display: flex; align-items: center; gap: 10px; color: var(--ink); text-decoration: none; font: 800 1.2rem var(--display); }
+.brand img { width: 32px; height: 32px; image-rendering: pixelated; border-radius: 4px; }
+nav.links { display: flex; gap: 20px; flex-wrap: wrap; justify-content: flex-end; }
+nav.links a { color: var(--muted); text-decoration: none; font-weight: 500; font-size: 0.95rem; }
+nav.links a:hover { color: var(--ink); }
+@media (max-width: 560px) { nav.links .optional { display: none; } }
+
+/* Hero */
+.hero { padding: 48px 0 64px; }
+.hero .wrap { display: grid; gap: 40px; align-items: center; }
+@media (min-width: 900px) { .hero .wrap { grid-template-columns: 1fr 1.05fr; gap: 56px; } }
+.hero h1 { font-size: clamp(2.4rem, 6.2vw, 4.1rem); font-weight: 800; letter-spacing: -0.025em; }
+.hero h1 em { font-style: normal; color: var(--accent); }
+.lede { margin-top: 20px; font-size: 1.2rem; color: var(--muted); max-width: 34rem; }
+.actions { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.button {
+  display: inline-flex; align-items: center; gap: 8px; padding: 12px 18px;
+  font: 600 1rem var(--body); text-decoration: none; border-radius: 6px;
+  border: 2px solid var(--accent); color: var(--accent); background: transparent;
+}
+.button.primary { background: var(--accent); color: var(--accent-ink); }
+.button:hover { filter: brightness(1.12); }
+.small { font-size: 0.9rem; color: var(--muted); }
+.actions + .small { margin-top: 14px; }
+
+figure.tv { margin: 0; }
+.bezel { background: var(--bezel); padding: clamp(10px, 2.2vw, 20px); border-radius: 14px; box-shadow: 0 18px 40px -22px rgba(0, 0, 40, 0.55); }
+.bezel canvas { display: block; width: 100%; height: auto; aspect-ratio: 384 / 304; image-rendering: pixelated; background: #D7D7D7; border-radius: 4px; }
+figure.tv figcaption { margin-top: 12px; font-size: 0.88rem; color: var(--muted); max-width: 36rem; }
+.tv-controls { display: flex; gap: 12px; align-items: center; margin-top: 10px; }
+.tv-controls button {
+  font: 500 0.85rem var(--mono); color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 4px; padding: 4px 10px; cursor: pointer;
+}
+.tv-controls output { font: 400 0.85rem var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* Measured facts */
+.facts { background: var(--surface); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 56px 0; }
+.facts .intro { max-width: 44rem; }
+.facts .intro p { margin-top: 14px; color: var(--muted); }
+.fact-grid { margin-top: 36px; display: grid; gap: 28px; }
+@media (min-width: 760px) { .fact-grid { grid-template-columns: repeat(3, 1fr); gap: 36px; } }
+.fact { border-top: 3px solid var(--ink); padding-top: 16px; }
+.fact .figure { font: 800 clamp(2.2rem, 5vw, 3rem)/1 var(--display); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.fact .what { margin-top: 6px; font: 500 0.8rem var(--mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--mark); }
+.fact p { margin-top: 12px; color: var(--muted); font-size: 0.98rem; }
+
+/* Sections */
+section.block { padding: 72px 0; }
+section.block + section.block { padding-top: 0; }
+.section-head { max-width: 44rem; }
+.section-head p { margin-top: 14px; color: var(--muted); font-size: 1.1rem; }
+.cols { margin-top: 36px; display: grid; gap: 32px 48px; }
+@media (min-width: 760px) { .cols { grid-template-columns: repeat(2, 1fr); } }
+@media (min-width: 1040px) { .cols.three { grid-template-columns: repeat(3, 1fr); } }
+.item p { margin-top: 8px; color: var(--muted); }
+
+.windows { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 8px; padding: 0; list-style: none; }
+.windows li { font: 500 0.88rem var(--mono); background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 5px 10px; }
+
+.machines { margin-top: 36px; display: grid; gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+@media (min-width: 700px) { .machines { grid-template-columns: repeat(2, 1fr); } }
+@media (min-width: 1040px) { .machines { grid-template-columns: repeat(4, 1fr); } }
+.machine { background: var(--surface); padding: 22px; }
+.machine .name { font: 700 1.15rem var(--display); }
+.machine .spec { margin-top: 4px; font: 400 0.8rem var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; }
+.machine p { margin-top: 10px; color: var(--muted); font-size: 0.95rem; }
+
+ul.plain { margin: 12px 0 0; padding-left: 1.2em; color: var(--muted); }
+ul.plain li + li { margin-top: 6px; }
+ul.plain strong { color: var(--ink); font-weight: 600; }
+
+/* Download */
+.download { background: var(--surface); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 64px 0; }
+.dl-grid { margin-top: 32px; display: grid; gap: 16px; }
+@media (min-width: 700px) { .dl-grid { grid-template-columns: repeat(2, 1fr); } }
+@media (min-width: 1040px) { .dl-grid { grid-template-columns: repeat(4, 1fr); } }
+.dl { display: flex; flex-direction: column; gap: 10px; padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); }
+.dl.here { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.dl .os { font: 700 1.1rem var(--display); }
+.dl .file { font: 400 0.78rem var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.dl p { font-size: 0.92rem; color: var(--muted); }
+.dl .button { margin-top: auto; justify-content: center; }
+.here-tag { font: 500 0.72rem var(--mono); text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); }
+pre { margin: 0; overflow-x: auto; font: 400 0.82rem/1.5 var(--mono); background: var(--sunk); padding: 10px 12px; border-radius: 4px; }
+.after { margin-top: 36px; display: grid; gap: 28px 48px; }
+@media (min-width: 760px) { .after { grid-template-columns: repeat(2, 1fr); } }
+.after p + p { margin-top: 10px; }
+.after p { color: var(--muted); }
+
+footer { padding: 40px 0 56px; color: var(--muted); font-size: 0.92rem; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 28px; justify-content: space-between; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { scroll-behavior: auto !important; }
+}
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#"><img src="favicon.png" alt="" width="32" height="32">ZX-Rustrum</a>
+    <nav class="links" aria-label="Sections">
+      <a class="optional" href="#watching">Watching</a>
+      <a class="optional" href="#machines">Machines</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/RobeeeJay/zx-rustrum">Source</a>
+    </nav>
+  </div>
+</header>
+<div class="stripes" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+
+<main>
+<section class="hero">
+  <div class="wrap">
+    <div>
+      <h1>A Spectrum emulator for seeing <em>how</em> the game does it.</h1>
+      <p class="lede">The 48K, 128K, +2A and +3, and the ZX81, on a Z80 timed by the bus cycle. Its debugging windows can sit on a second monitor and show you, while a game runs, which routine drew that sprite, where the score lives, and why the border flickers exactly there.</p>
+      <div class="actions">
+        <a class="button primary" id="hero-download" href="#download">Download</a>
+        <a class="button" href="https://github.com/RobeeeJay/zx-rustrum">Read the source</a>
+      </div>
+      <p class="small" id="hero-note">For macOS, Windows and Linux. No ROMs are included, so bring your own.</p>
+    </div>
+
+    <figure class="tv">
+      <div class="bezel">
+        <canvas id="tape" width="384" height="304" role="img" aria-label="A Spectrum screen loading from tape: red and cyan stripes of pilot tone in the border, then blue and yellow data stripes while the ZX-Rustrum logo fills in, third by third, and is coloured in by its attributes at the end."></canvas>
+      </div>
+      <div class="tv-controls">
+        <button type="button" id="tape-toggle" aria-pressed="false">Pause</button>
+        <output id="tape-status" aria-live="off">&nbsp;</output>
+      </div>
+      <figcaption>This isn't a recording. The page drew it in JavaScript from the ROM loader's own pulse lengths, at the 48K's real speed: 2,168 T-states for each half of the pilot tone, 855 for a 0 bit and 1,710 for a 1, and 224 T-states to a line. The bytes being loaded are the logo's, in the order the display file keeps them.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="facts" aria-labelledby="facts-title">
+  <div class="wrap">
+    <div class="intro">
+      <h2 id="facts-title">Checked against a real 48K</h2>
+      <p>The timing was settled by comparing the emulator with photographs of a real machine, not by adjusting constants until things looked about right. So when it shows you something, the real machine did it too.</p>
+    </div>
+    <div class="fact-grid">
+      <div class="fact">
+        <div class="figure">30 of 30</div>
+        <div class="what">HALT2INT</div>
+        <p>Mark Woodmass's test reads the R register as an interrupt is taken after a HALT, which pins interrupt timing, contention and the floating bus down at once. Every value matches the real machine's, in both the early and late timing variants.</p>
+      </div>
+      <div class="fact">
+        <div class="figure">116,736</div>
+        <div class="what">Border Break</div>
+        <p>Every pixel of introspec and gonzy's border demo, border included, is identical to a photograph of a real 48K. The border is drawn by T-state rather than by scanline, two pixels to each.</p>
+      </div>
+      <div class="fact">
+        <div class="figure">zexall</div>
+        <div class="what">Z80 exerciser</div>
+        <p>zexdoc and zexall both pass, including zexall's tests of the undocumented flags. Contention lands at the right T-state inside an instruction, because the bus is asked at every cycle.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="block" id="watching" aria-labelledby="watching-title">
+  <div class="wrap">
+    <div class="section-head">
+      <h2 id="watching-title">Made for watching</h2>
+      <p>Plenty of emulators will play a game. This one is for slowing it down until you can see what it's doing, and when.</p>
+    </div>
+    <div class="cols three">
+      <div class="item">
+        <h3>Race the Beam</h3>
+        <p>Runs the machine at five seconds a frame, so you can watch the beam crawl down the screen. What it has drawn fades behind it, so the trail says how long ago each part was painted. Writes are marked red if the beam had already passed them, which is what a flickering sprite is.</p>
+      </div>
+      <div class="item">
+        <h3>Cursor Beam</h3>
+        <p>Pause, then hover over the picture. The frame is replayed to the T-state under the cursor: above it, the screen as the beam left it; below it, what the display file holds at that instant, dimmed, because the ULA hasn't put it out yet.</p>
+      </div>
+      <div class="item">
+        <h3>Slow draw</h3>
+        <p>Parks the CPU after a set number of writes a frame, so a screen that normally appears at once assembles over several seconds, byte by byte.</p>
+      </div>
+      <div class="item">
+        <h3>Back buffers, found</h3>
+        <p>Plenty of games build the frame somewhere else and copy it to the screen. The detector finds that buffer by watching for copies into video RAM, and a window shows it being drawn.</p>
+      </div>
+      <div class="item">
+        <h3>CRT and composite</h3>
+        <p>The picture on a tube, with the curve of the glass and a gap under every line, and if you like it down an aerial lead too, colour smeared by the subcarrier and all.</p>
+      </div>
+      <div class="item">
+        <h3>Recordings</h3>
+        <p>Record a game as RZX and play it back exactly, then read it instruction by instruction. Or write the screen out as video, if <code>ffmpeg</code> is on your path.</p>
+      </div>
+    </div>
+
+    <ul class="windows" aria-label="Debug windows">
+      <li>RAM map</li><li>Debugger</li><li>Call flow</li><li>Profiler</li><li>Graphics</li><li>Back buffer</li><li>Scope</li><li>Tape</li><li>Keyboard</li><li>Hardware</li><li>Input</li><li>Disk</li><li>Microdrive</li><li>Printer</li><li>Training</li>
+    </ul>
+    <p class="small" style="margin-top:12px">Each one is a real window of its own, and opens where you last left it.</p>
+  </div>
+</section>
+
+<section class="block" aria-labelledby="apart-title">
+  <div class="wrap">
+    <div class="section-head">
+      <h2 id="apart-title">Taking a game apart</h2>
+      <p>What the debugger knows is what has actually run, so it shows code where code was fetched and data everywhere else.</p>
+    </div>
+    <div class="cols three">
+      <div class="item">
+        <h3>Notes beside the tape</h3>
+        <p>Labels and comments typed into the disassembly go to a plain text file next to the tape, so you can read, edit and diff them without the emulator. An exported program assembles back into the same bytes, or it isn't an export.</p>
+      </div>
+      <div class="item">
+        <h3>Call flow</h3>
+        <p>The same calls four ways: one turn of the main loop as it happened, who calls whom, a flame graph, and a timeline against the frame, with the stretch where the ULA is drawing shaded.</p>
+      </div>
+      <div class="item">
+        <h3>An MCP server</h3>
+        <p>The emulator without a window, for a language model to drive: load, run, break, read memory, disassemble and write notes. It's a separate binary, built from source. <a href="https://github.com/RobeeeJay/zx-rustrum/blob/main/docs/mcp.md">The tools</a>.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="block" id="machines" aria-labelledby="machines-title">
+  <div class="wrap">
+    <div class="section-head">
+      <h2 id="machines-title">Machines, and what plugs into them</h2>
+      <p>Switch machine from the dropdown at any time, as long as its ROM is there. One that's missing stays in the list, greyed out, rather than vanishing.</p>
+    </div>
+    <div class="machines">
+      <div class="machine">
+        <div class="name">48K</div>
+        <div class="spec">3.5 MHz · 69,888 T a frame</div>
+        <p>Early and late timing, and issue 2 or issue 3 boards, which some tape protections can tell apart.</p>
+      </div>
+      <div class="machine">
+        <div class="name">128K</div>
+        <div class="spec">3.5469 MHz · 70,908 T a frame</div>
+        <p>Paged banks, the shadow screen, and contention that follows the bank rather than the address. The AY, of course.</p>
+      </div>
+      <div class="machine">
+        <div class="name">+2A and +3</div>
+        <div class="spec">four ROMs · all-RAM paging</div>
+        <p>The second paging latch and its special modes. The +3 has a working disk controller, with DSK and IPF images.</p>
+      </div>
+      <div class="machine">
+        <div class="name">ZX81</div>
+        <div class="spec">1K or 16K</div>
+        <p>The CPU walks the display file while the ULA watches the bus, as the real one does, which is why hi-res programs work with no special cases.</p>
+      </div>
+    </div>
+
+    <div class="cols">
+      <div class="item">
+        <h3>Hardware</h3>
+        <ul class="plain">
+          <li><strong>Interface 1</strong> with up to eight microdrives</li>
+          <li><strong>Multiface</strong> One, 128 and 3, with a red button on the main window</li>
+          <li><strong>Currah µSpeech</strong>, emulated as the chip, not as samples</li>
+          <li><strong>Fuller Audio Box</strong> and <strong>Cheetah SpecDrum</strong></li>
+          <li><strong>Kempston</strong> or <strong>AMX</strong> mouse</li>
+          <li><strong>ZX Printer</strong> or <strong>Alphacom 32</strong>, paper and all</li>
+          <li>Kempston, Sinclair, Cursor and Fuller joysticks, from the keyboard or a gamepad</li>
+        </ul>
+        <p class="small" style="margin-top:12px">The Hardware window says how far each one is emulated, because a switch that turns on nothing is worse than no switch.</p>
+      </div>
+      <div class="item">
+        <h3>Files</h3>
+        <ul class="plain">
+          <li><strong>Tapes:</strong> TZX and TAP, zipped or not, and the ZX81's P, 81 and P81. Played as pulses, so turbo loaders work, with Fastload for the ROM's own loader.</li>
+          <li><strong>Snapshots:</strong> SZX, SNA, Z80 and SCR, plus ten in-memory quicksaves of the whole machine.</li>
+          <li><strong>Recordings:</strong> RZX, recorded and played back.</li>
+          <li><strong>Disks and cartridges:</strong> DSK and IPF on the +3, MDR on the microdrives.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="download" id="download" aria-labelledby="download-title">
+  <div class="wrap">
+    <div class="section-head">
+      <h2 id="download-title">Download</h2>
+      <p id="release-line">The latest build for each platform is on <a href="https://github.com/RobeeeJay/zx-rustrum/releases/latest">the releases page</a>.</p>
+    </div>
+    <div class="dl-grid">
+      <div class="dl" data-os="mac">
+        <span class="here-tag" hidden>Your system</span>
+        <div class="os">Mac, Apple silicon</div>
+        <div class="file" data-file="macos-arm64">ZX-Rustrum-&lt;version&gt;-macos-arm64.dmg</div>
+        <p>Open it and drag ZX-Rustrum into Applications. Signed and notarised.</p>
+        <a class="button primary" data-asset="macos-arm64" href="https://github.com/RobeeeJay/zx-rustrum/releases/latest">Download</a>
+      </div>
+      <div class="dl" data-os="mac">
+        <span class="here-tag" hidden>Your system</span>
+        <div class="os">Mac, Intel</div>
+        <div class="file" data-file="macos-x86_64">ZX-Rustrum-&lt;version&gt;-macos-x86_64.dmg</div>
+        <p>Same as above, for a Mac from before Apple silicon.</p>
+        <a class="button primary" data-asset="macos-x86_64" href="https://github.com/RobeeeJay/zx-rustrum/releases/latest">Download</a>
+      </div>
+      <div class="dl" data-os="windows">
+        <span class="here-tag" hidden>Your system</span>
+        <div class="os">Windows</div>
+        <div class="file" data-file="windows-x86_64">zx-rustrum-&lt;version&gt;-windows-x86_64.zip</div>
+        <p>Unzip it and run <code>zx-rustrum.exe</code>. It isn't signed, so SmartScreen may stop it the first time: <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
+        <a class="button primary" data-asset="windows-x86_64" href="https://github.com/RobeeeJay/zx-rustrum/releases/latest">Download</a>
+      </div>
+      <div class="dl" data-os="linux">
+        <span class="here-tag" hidden>Your system</span>
+        <div class="os">Linux, x86-64</div>
+        <div class="file" data-file="linux-x86_64">zx-rustrum-&lt;version&gt;-linux-x86_64.tar.gz</div>
+        <p>Unpack it and run <code>./zx-rustrum</code>. It wants ALSA for sound and <code>xdg-desktop-portal</code> for file dialogs.</p>
+        <a class="button primary" data-asset="linux-x86_64" href="https://github.com/RobeeeJay/zx-rustrum/releases/latest">Download</a>
+      </div>
+    </div>
+
+    <div class="after">
+      <div>
+        <h3>ROMs</h3>
+        <p>None are included, because they're still somebody's copyright. Without one you get the built-in demo ROM, which builds a screen off in RAM and copies it across, to give the back-buffer detector something to find.</p>
+        <p>Use <strong>File ▸ Load ROM…</strong> and pick any one of yours. The emulator scans that folder for the others and picks up what it finds, so you only do it once.</p>
+      </div>
+      <div>
+        <h3>What it doesn't do yet</h3>
+        <p>The big one is divMMC and divIDE with esxDOS. Interface 2 cartridges, TR-DOS, +D and DISCiPLE, the Timex machines and the Pentagon aren't there either. <a href="https://github.com/RobeeeJay/zx-rustrum/blob/main/docs/missing.md">The full list</a> was checked against the source, not written from memory.</p>
+        <p>It's built and run on a Mac day to day. Linux is tested on every push and Windows at every release, but neither is driven by hand as often.</p>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>ZX-Rustrum: the machine it emulates, by way of the language it's written in.</span>
+    <span><a href="https://github.com/RobeeeJay/zx-rustrum">GitHub</a> · <a href="https://github.com/RobeeeJay/zx-rustrum/issues">Report a bug</a> · <a href="https://github.com/RobeeeJay/zx-rustrum/blob/main/docs/build.md">Build from source</a></span>
+  </div>
+</footer>
+
+<script>
+// Downloads: name the newest release and link each card straight to its file.
+// If the API can't be reached (rate limit, offline), every link stays pointed at
+// the releases page, which is always right.
+(function () {
+  var ua = navigator.userAgent;
+  var os = /Windows/.test(ua) ? "windows" : /Mac OS X|Macintosh/.test(ua) && !/iPhone|iPad/.test(ua) ? "mac" : /Linux/.test(ua) && !/Android/.test(ua) ? "linux" : null;
+  if (os) {
+    document.querySelectorAll('.dl[data-os="' + os + '"]').forEach(function (card) {
+      card.classList.add("here");
+      card.querySelector(".here-tag").hidden = false;
+    });
+  }
+
+  fetch("https://api.github.com/repos/RobeeeJay/zx-rustrum/releases/latest", { headers: { Accept: "application/vnd.github+json" } })
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (rel) {
+      var version = (rel.tag_name || "").replace(/^v/, "");
+      (rel.assets || []).forEach(function (asset) {
+        var m = asset.name.match(/(macos-arm64|macos-x86_64|windows-x86_64|linux-x86_64)/);
+        if (!m) return;
+        document.querySelectorAll('[data-asset="' + m[1] + '"]').forEach(function (a) { a.href = asset.browser_download_url; });
+        document.querySelectorAll('[data-file="' + m[1] + '"]').forEach(function (f) { f.textContent = asset.name; });
+      });
+      if (version) {
+        var when = rel.published_at ? new Date(rel.published_at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" }) : "";
+        var line = document.getElementById("release-line");
+        line.innerHTML = "";
+        line.append("Version " + version + (when ? ", released " + when + ". " : ". "));
+        var a = document.createElement("a");
+        a.href = rel.html_url;
+        a.textContent = "What changed";
+        line.append(a, ".");
+        document.getElementById("hero-download").textContent = "Download " + version;
+      }
+    })
+    .catch(function () {});
+})();
+
+// The tape. Everything is counted in T-states of a 48K at 3.5 MHz; the border
+// changes colour at every edge the ROM's loader sees, as LD-EDGE makes it do.
+(function () {
+  var canvas = document.getElementById("tape");
+  var ctx = canvas.getContext("2d");
+  var toggle = document.getElementById("tape-toggle");
+  var status = document.getElementById("tape-status");
+
+  var CLOCK = 3500000, FRAME_T = 69888, LINE_T = 224;
+  var PILOT = 2168, SYNC1 = 667, SYNC2 = 735, ZERO = 855, ONE = 1710, PILOT_PULSES = 3223;
+  var PAL = [
+    [0, 0, 0], [0, 0, 215], [215, 0, 0], [215, 0, 215], [0, 215, 0], [0, 215, 215], [215, 215, 0], [215, 215, 215],
+    [0, 0, 0], [0, 0, 255], [255, 0, 0], [255, 0, 255], [0, 255, 0], [0, 255, 255], [255, 255, 0], [255, 255, 255]
+  ];
+  var css = PAL.map(function (c) { return "rgb(" + c.join(",") + ")"; });
+
+  var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var img = new Image();
+  img.src = "logo.png";
+  img.onload = function () { start(screenBytes(img)); };
+  img.onerror = function () { start(new Uint8Array(6912).fill(0)); };
+
+  // The logo as the 6,912 bytes of a Spectrum screen: a bitmap where every
+  // pixel that isn't black is set, and one attribute per cell taking its ink
+  // from the commonest colour in it, bright, on black paper.
+  function screenBytes(image) {
+    var bytes = new Uint8Array(6912);
+    var off = document.createElement("canvas");
+    off.width = 256; off.height = 192;
+    var o = off.getContext("2d");
+    o.imageSmoothingEnabled = false;
+    o.fillStyle = "#000";
+    o.fillRect(0, 0, 256, 192);
+    o.drawImage(image, 32, 0, 192, 192);
+    var px;
+    try { px = o.getImageData(0, 0, 256, 192).data; } catch (e) { return bytes; }
+    function nearest(i) {
+      var best = 0, bd = 1e9;
+      for (var k = 8; k < 16; k++) {
+        var c = PAL[k], d = (c[0] - px[i]) * (c[0] - px[i]) + (c[1] - px[i + 1]) * (c[1] - px[i + 1]) + (c[2] - px[i + 2]) * (c[2] - px[i + 2]);
+        if (d < bd) { bd = d; best = k - 8; }
+      }
+      return best;
+    }
+    for (var a = 0; a < 6144; a++) {
+      var x = (a & 31) * 8, y = ((a >> 8) & 7) | ((a >> 2) & 0x38) | ((a >> 5) & 0xC0), b = 0;
+      for (var bit = 0; bit < 8; bit++) if (nearest((y * 256 + x + bit) * 4) !== 0) b |= 0x80 >> bit;
+      bytes[a] = b;
+    }
+    for (var cell = 0; cell < 768; cell++) {
+      var cx = (cell & 31) * 8, cy = (cell >> 5) * 8, count = [0, 0, 0, 0, 0, 0, 0, 0];
+      for (var yy = 0; yy < 8; yy++) for (var xx = 0; xx < 8; xx++) count[nearest(((cy + yy) * 256 + cx + xx) * 4)]++;
+      var ink = 7, most = 0;
+      for (var k = 1; k < 8; k++) if (count[k] > most) { most = count[k]; ink = k; }
+      bytes[6144 + cell] = 0x40 | ink; // bright, black paper
+    }
+    return bytes;
+  }
+
+  function start(bytes) {
+    // The block as the ROM saves it: flag $FF, the screen, then the checksum.
+    var block = new Uint8Array(6914);
+    block[0] = 0xFF;
+    block.set(bytes, 1);
+    var sum = 0;
+    for (var i = 0; i < 6913; i++) sum ^= block[i];
+    block[6913] = sum;
+
+    var LEAD = CLOCK; // a second of silence, border white, after LOAD ""
+    var edges = [], t = LEAD;
+    for (i = 0; i < PILOT_PULSES; i++) edges.push(t += PILOT);
+    var pilotEnd = edges.length;
+    edges.push(t += SYNC1, t += SYNC2);
+    var byteDone = new Float64Array(block.length);
+    for (i = 0; i < block.length; i++) {
+      for (var bit = 7; bit >= 0; bit--) {
+        var len = (block[i] >> bit) & 1 ? ONE : ZERO;
+        edges.push(t += len, t += len);
+      }
+      byteDone[i] = t;
+    }
+    var tapeEnd = t;
+    var loopFrames = Math.ceil((tapeEnd + 5 * CLOCK) / FRAME_T);
+    var E = new Float64Array(edges);
+
+    var paper = ctx.createImageData(256, 192);
+    var screen = new Uint8Array(6912);
+    var applied = 0;
+
+    function clearScreen() {
+      screen.fill(0);
+      for (var c = 6144; c < 6912; c++) screen[c] = 0x38; // white paper, black ink
+      applied = 0;
+      for (var p = 0; p < 256 * 192; p++) {
+        var q = p * 4;
+        paper.data[q] = paper.data[q + 1] = paper.data[q + 2] = 215;
+        paper.data[q + 3] = 255;
+      }
+    }
+    function paintCell(cell) {
+      var attr = screen[6144 + cell], br = attr & 0x40 ? 8 : 0;
+      var ink = PAL[(attr & 7) + br], pap = PAL[((attr >> 3) & 7) + br];
+      var cx = (cell & 31) * 8, cy = (cell >> 5) * 8;
+      for (var yy = 0; yy < 8; yy++) {
+        var y = cy + yy;
+        var a = ((y & 0xC0) << 5) | ((y & 7) << 8) | ((y & 0x38) << 2) | (cx >> 3);
+        var b = screen[a];
+        for (var xx = 0; xx < 8; xx++) {
+          var c = b & (0x80 >> xx) ? ink : pap, q = (y * 256 + cx + xx) * 4;
+          paper.data[q] = c[0]; paper.data[q + 1] = c[1]; paper.data[q + 2] = c[2];
+        }
+      }
+    }
+    function load(upTo) {
+      while (applied < 6912 && byteDone[applied + 1] <= upTo) {
+        var a = applied;
+        screen[a] = block[a + 1];
+        if (a < 6144) {
+          var y = ((a >> 8) & 7) | ((a >> 2) & 0x38) | ((a >> 5) & 0xC0);
+          paintCell((y >> 3) * 32 + (a & 31));
+        } else {
+          paintCell(a - 6144);
+        }
+        applied++;
+      }
+    }
+    // The first edge after time t, by bisection.
+    function edgeAfter(t) {
+      var lo = 0, hi = E.length;
+      while (lo < hi) { var mid = (lo + hi) >> 1; if (E[mid] <= t) lo = mid + 1; else hi = mid; }
+      return lo;
+    }
+    function colourAt(idx, t) {
+      if (t < LEAD || t >= tapeEnd) return 7;
+      var level = idx & 1;
+      return idx < pilotEnd + 2 ? (level ? 5 : 2) : (level ? 6 : 1);
+    }
+
+    var last = -1;
+    function drawFrame(frame) {
+      if (last < 0 || frame < last) clearScreen();
+      last = frame;
+      var f0 = frame * FRAME_T;
+      load(f0);
+      for (var r = 0; r < 304; r++) {
+        var t0 = f0 + r * LINE_T - 32, t1 = t0 + 192, x = 0;
+        var idx = edgeAfter(t0), t = t0;
+        while (t < t1) {
+          var next = idx < E.length ? Math.min(E[idx], t1) : t1;
+          if (t < LEAD && next > LEAD) next = LEAD;
+          var x1 = Math.round((next - t0) * 2);
+          ctx.fillStyle = css[colourAt(idx, t)];
+          ctx.fillRect(x, r, x1 - x, 1);
+          x = x1; t = next;
+          if (idx < E.length && E[idx] <= t) idx++;
+        }
+      }
+      ctx.putImageData(paper, 64, 64);
+      var stage = f0 < LEAD ? "LOAD \"\"" : f0 < E[pilotEnd] ? "pilot tone" : f0 < tapeEnd ? "byte " + applied.toLocaleString("en-GB") + " of 6,912" : "loaded";
+      status.textContent = stage;
+    }
+
+    if (reduce) {
+      // One still frame part way through, rather than forty seconds of stripes.
+      var still = Math.floor((LEAD + PILOT * PILOT_PULSES + (tapeEnd - LEAD) * 0.55) / FRAME_T);
+      clearScreen();
+      drawFrame(still);
+      toggle.textContent = "Play";
+      toggle.setAttribute("aria-pressed", "true");
+    }
+
+    var running = !reduce, visible = true, played = reduce ? still * FRAME_T / CLOCK * 1000 : 0, then = null;
+    // ?at=20 starts the tape twenty seconds in, for looking at one moment.
+    var at = parseFloat(new URLSearchParams(location.search).get("at"));
+    if (at >= 0) { played = at * 1000; running = false; toggle.textContent = "Play"; toggle.setAttribute("aria-pressed", "true"); }
+    function frameNow() { return Math.floor(played / 1000 * CLOCK / FRAME_T) % loopFrames; }
+    if (!reduce) drawFrame(frameNow());
+    function tick(now) {
+      if (running && visible) {
+        if (then !== null) played += Math.min(now - then, 100);
+        then = now;
+        var frame = frameNow();
+        if (frame !== last) drawFrame(frame);
+      } else {
+        then = null;
+      }
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+
+    toggle.addEventListener("click", function () {
+      running = !running;
+      toggle.textContent = running ? "Pause" : "Play";
+      toggle.setAttribute("aria-pressed", String(!running));
+    });
+    if ("IntersectionObserver" in window) {
+      new IntersectionObserver(function (entries) { visible = entries[0].isIntersecting; }).observe(canvas);
+    }
+  }
+})();
+</script>
+</body>
+</html>

@@ -223,6 +223,56 @@ Per platform:
 No ROMs are shipped, so a packaged build starts with the machines greyed out
 until ROMs are put where it looks.
 
+## The Website
+
+The project's page is `site/`, a single `index.html` with its pictures beside
+it, served by GitHub Pages exactly as it sits in the tree. There's no generator
+and no build step, because a page that only says what the emulator is and
+where to get it doesn't need one, and a static file can't break in CI.
+
+To look at it before pushing, serve the directory rather than opening the file.
+The tape on the front page reads the logo's pixels back out of a canvas, and a
+browser won't allow that from `file://`:
+
+```
+python3 -m http.server -d site 8000
+```
+
+Then open <http://localhost:8000/>. Adding `?at=12` starts the tape twelve
+seconds in and holds it there, which is how to look at one moment of the load
+without sitting through the pilot tone every time.
+
+The download buttons ask GitHub's API for the latest release when the page
+opens and point each one straight at its file. If the API can't be reached,
+which happens when a visitor has run out of unauthenticated requests, the
+buttons stay pointed at the releases page and still work.
+
+`.github/workflows/pages.yml` publishes it on any push to main that touches
+`site/`, or by hand from the Actions tab. It needs switching on once: in the
+repository's **Settings ▸ Pages**, set **Source** to **GitHub Actions**. Until
+that's done the workflow fails at its first step, which is harmless but red.
+
+**A push that changes only `site/` still runs the main build as well**, since
+`release.yml` has no path filter, so it costs a Linux test job like any other
+push.
+
+### The Custom Domain
+
+The page is served at `https://robeeejay.github.io/zx-rustrum/` until a domain
+is pointed at it. To use `zxrustrum.torturedsouls.com`:
+
+1. At the DNS provider for `torturedsouls.com`, add a `CNAME` record for
+   `zxrustrum` pointing at `robeeejay.github.io`.
+2. In **Settings ▸ Pages**, put `zxrustrum.torturedsouls.com` under **Custom
+   domain** and save. GitHub checks the DNS, which can take a while to see a new
+   record.
+3. Once the check passes, tick **Enforce HTTPS**.
+
+No `CNAME` file goes in `site/`. That file is how a branch-published site is
+told its domain; a site published by a workflow takes the domain from the
+setting and ignores the file. Every link on the page is relative or points at
+GitHub, so nothing in it changes when the domain does.
+
 ## Source Layout
 
 | Path | What |
