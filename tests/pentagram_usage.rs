@@ -325,8 +325,7 @@ fn who_writes_the_sprites() {
     spec.bus.breaks.write_range = Some((0x6DD7, 0xA708));
     let mut writers: std::collections::BTreeMap<String, u64> = Default::default();
     let mut carry = 0;
-    for frame in 0..recording.len() {
-        let f = &recording.frames[frame];
+    for (frame, f) in recording.frames.iter().enumerate() {
         let (asked, left) = zx_rustrum::rzx::owed(f.fetches.max(1) as u32, carry);
         spec.bus
             .playback
@@ -409,8 +408,7 @@ fn how_often_each_sprite_is_drawn_at_each_shift() {
     spec.breakpoints.push(clipped);
     let mut counts = std::collections::BTreeMap::<(String, u16, u8, u8), (u64, u64)>::new();
     let mut carry = 0;
-    for frame in 0..recording.len() {
-        let f = &recording.frames[frame];
+    for (frame, f) in recording.frames.iter().enumerate() {
         let (asked, left) = zx_rustrum::rzx::owed(f.fetches.max(1) as u32, carry);
         spec.bus
             .playback
